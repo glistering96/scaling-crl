@@ -76,19 +76,9 @@ def monitor_and_log(run_dir, log_dir='tensorboard_logs'):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
-    parser.add_argument('--run_dir', type=str, help='Training run directory')
+    parser.add_argument('--run_dir', type=str, default='.', help='Training run directory')
     parser.add_argument('--log_dir', type=str, default='tensorboard_logs', 
                         help='TensorBoard log directory')
     args = parser.parse_args()
     
-    if args.run_dir:
-        run_dir = args.run_dir
-    else:
-        # Auto-detect latest run
-        runs = sorted(Path('.').glob('tsp_*'), key=lambda p: p.stat().st_mtime, reverse=True)
-        if not runs:
-            print("No training run found!")
-            exit(1)
-        run_dir = str(runs[0])
-    
-    monitor_and_log(run_dir, args.log_dir)
+    monitor_and_log(args.run_dir, args.log_dir)
