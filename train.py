@@ -512,11 +512,12 @@ if __name__ == "__main__":
                 backend="positional",
             )
             
-            # Observation: current_pos (2) + city_coords (2*n) + visited (n) + goal (2)
-            args.obs_dim = 2 + 2 * num_cities + num_cities + 2
-            # Goal is the starting city position
-            args.goal_start_idx = args.obs_dim - 2
-            args.goal_end_idx = args.obs_dim
+            # TSP obs: current_pos (2) + city_coords (2*n) + visited (n)
+            # Goal: current_pos from future states (where agent will be)
+            args.obs_dim = 2 + 2 * num_cities + num_cities
+            # Goal is current position (first 2 elements) from future states
+            args.goal_start_idx = 0
+            args.goal_end_idx = 2
 
         else:
             raise NotImplementedError

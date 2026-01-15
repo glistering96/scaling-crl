@@ -58,13 +58,12 @@ class TSP:
         self.distance_penalty_scale = distance_penalty_scale
         self.backend = backend
         
-        # For compatibility with Brax wrapper, we define action/obs sizes
+        # For compatibility with Brax wrapper, we define action/obs sizes  
         self._action_size = 2  # (x, y) target coordinates
         self._observation_size = (
-            2 +  # current position (x, y)
+            2 +  # current position (x, y) - used as goal in HER
             2 * num_cities +  # all city coordinates (flattened)
-            num_cities +  # visited mask
-            2  # goal (starting city coordinates)
+            num_cities  # visited mask
         )
         
     @property
@@ -105,14 +104,14 @@ class TSP:
         visited = jp.zeros(self.num_cities, dtype=jp.float32)
         visited = visited.at[0].set(1.0)
         
-        # Goal is to return to starting city
-        goal = city_coords[0]
+        # Create observation (current_pos will be used as goal from future states)
+        obs = self._create_observation(current_pos, city_coords, visited)
         
-        # Create observation
-        obs = self._create_observation(current_pos, city_coords, visited, goal)
-        
-        # Create minimal pipeline state (TSP doesn't use physics)
-        # We'll store TSP-specific state in metrics
+        # Create a minimal pipeline state for Brax compatibility
+        # Using a simple dict-like structure
+        from collections import namedtuple
+        PipelineState = namedtuple('PipelineState', ['step'])
+        pipeline_state = PipelineState(step=jp.float32(0))
         reward, done, zero = jp.zeros(3)
         
         metrics = {
@@ -199,9 +198,8 @@ class TSP:
         total_distance = state.metrics["total_distance"] + distance
         cities_visited = jp.sum(new_visited)
         
-        # Distance to goal (starting city)
-        goal = city_coords[0]
-        dist_to_goal = jp.linalg.norm(next_pos - goal)
+        # Distance to goal (starting city) for metrics
+        dist_to_goal = jp.linalg.norm(next_pos - city_coords[0])
         
         # Success: all cities visited and back near start
         success = jp.float32(all_visited & (dist_to_goal < 0.5))
@@ -213,7 +211,7 @@ class TSP:
             seed = state.info["seed"]
         
         # Create new observation
-        obs = self._create_observation(next_pos, city_coords, new_visited, goal)
+        obs = self._create_observation(next_pos, city_coords, new_visited)
         
         # Update info
         info = {
@@ -248,26 +246,23 @@ class TSP:
         self,
         current_pos: jax.Array,
         city_coords: jax.Array,
-        visited: jax.Array,
-        goal: jax.Array
+        visited: jax.Array
     ) -> jax.Array:
         """
         Create observation vector.
         
         Args:
-            current_pos: (2,) current position
+            current_pos: (2,) current position - extracted as goal from future states
             city_coords: (num_cities, 2) city coordinates
             visited: (num_cities,) visited mask
-            goal: (2,) goal position (starting city)
             
         Returns:
             Flattened observation vector
         """
         obs = jp.concatenate([
-            current_pos,  # Current position (2)
+            current_pos,  # Current position (2) - goal reference in HER
             city_coords.flatten(),  # All city coords (num_cities * 2)
             visited,  # Visited mask (num_cities)
-            goal,  # Goal position (2)
         ])
         return obs
 
