@@ -24,11 +24,24 @@ Integrating a Traveling Salesman Problem (TSP) environment into the scaling-crl 
 
 ### Commit Log
 
-#### [SETUP] Created feature branch
+#### [TSP] Add TSP environment implementation and unit tests
 
-- Branch: `feature/tsp-environment`
-- Created from: `main`
-- Purpose: Isolate TSP implementation from main codebase
+- **Commit**: 6c4ab5d
+- **Date**: 2026-01-15
+- **Changes**:
+  - Implemented `envs/tsp.py` with goal-conditioned interface
+  - Created comprehensive test suite (13 tests, all passing)
+  - Added `Notes.md` for tracking implementation
+  - Tests verify: init, reset, step, rewards, termination, JAX compatibility
+
+#### [INTEGRATION] Register TSP environment in training pipeline
+
+- **Commit**: Pending
+- **Date**: 2026-01-15
+- **Changes**:
+  - Modified `train.py` to register TSP environment
+  - Supports configurable city counts (`tsp_10`, `tsp_20`, etc.)
+  - Verified basic initialization works correctly
 
 ---
 
@@ -41,15 +54,31 @@ Integrating a Traveling Salesman Problem (TSP) environment into the scaling-crl 
 - [x] Created implementation plan with unit tests
 - [x] Established git branching strategy
 
-### Phase 2: Git Setup ⏳
+### Phase 2: Git Setup ✓
 
 - [x] Created feature branch: `feature/tsp-environment`
-- [ ] Initial commit with environment implementation
+- [x] Initial commit with environment implementation (6c4ab5d)
 
-### Phase 3: Environment Implementation 🔄
+### Phase 3: Environment Implementation ✓
+
+- [x] Status: **Completed**
+- [x] Implemented TSP environment class (`envs/tsp.py`)
+- [x] All functionality working: reset, step, rewards, termination
+- [x] JAX/JIT compatible, vmap-able
+- [x] Goal-conditioned interface implemented
+- [x] Integrated with `train.py` (supports `tsp_10`, `tsp_20`, etc.)
+
+### Phase 4: Unit Tests ✓
+
+- [x] Status: **Completed**
+- [x] Created comprehensive test suite (`tests/test_tsp.py`)
+- [x] All 13 tests passing
+- [x] Coverage: initialization, reset, step, rewards, termination, goal-conditioning, JAX compatibility
+
+### Phase 5: Configuration & Optimization 🔄
 
 - Status: In progress
-- Next: Implement TSP environment class
+- Next: Run initial training to measure VRAM usage
 
 ---
 
