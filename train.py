@@ -519,6 +519,27 @@ if __name__ == "__main__":
             args.goal_start_idx = 0
             args.goal_end_idx = 2
 
+
+        elif "tsp" in env_id:
+            from envs.tsp import TSP
+            # Parse number of cities from env_id (e.g., "tsp_20" -> 20 cities)
+            if "_" in env_id:
+                num_cities = int(env_id.split("_")[1])
+            else:
+                num_cities = 20
+            
+            env = TSP(
+                num_cities=num_cities,
+                backend="positional",
+            )
+            
+            # TSP obs: current_pos (2) + city_coords (2*n) + visited (n) + starting_city (2)
+            # Total: 4 + 3*n
+            args.obs_dim = 2 + 2 * num_cities + num_cities + 2
+            # Goal is starting city (last 2 elements of observation)
+            args.goal_start_idx = args.obs_dim - 2
+            args.goal_end_idx = args.obs_dim
+
         else:
             raise NotImplementedError
         

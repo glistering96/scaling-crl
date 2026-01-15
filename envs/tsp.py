@@ -61,9 +61,10 @@ class TSP:
         # For compatibility with Brax wrapper, we define action/obs sizes  
         self._action_size = 2  # (x, y) target coordinates
         self._observation_size = (
-            2 +  # current position (x, y) - used as goal in HER
+            2 +  # current position (x, y)
             2 * num_cities +  # all city coordinates (flattened)
-            num_cities  # visited mask
+            num_cities +  # visited mask
+            2  # starting city (goal for HER)
         )
         
     @property
@@ -104,8 +105,11 @@ class TSP:
         visited = jp.zeros(self.num_cities, dtype=jp.float32)
         visited = visited.at[0].set(1.0)
         
-        # Create observation (current_pos will be used as goal from future states)
-        obs = self._create_observation(current_pos, city_coords, visited)
+        # Starting city serves as goal reference
+        starting_city = city_coords[0]
+        
+        # Create observation including starting city
+        obs = self._create_observation(current_pos, city_coords, visited, starting_city)
         
         # Create a minimal pipeline state for Brax compatibility
         # Using a simple dict-like structure
@@ -210,8 +214,9 @@ class TSP:
         else:
             seed = state.info["seed"]
         
-        # Create new observation
-        obs = self._create_observation(next_pos, city_coords, new_visited)
+        # Create new observation including starting city
+        starting_city = city_coords[0]
+        obs = self._create_observation(next_pos, city_coords, new_visited, starting_city)
         
         # Update info
         info = {
@@ -246,23 +251,26 @@ class TSP:
         self,
         current_pos: jax.Array,
         city_coords: jax.Array,
-        visited: jax.Array
+        visited: jax.Array,
+        starting_city: jax.Array
     ) -> jax.Array:
         """
         Create observation vector.
         
         Args:
-            current_pos: (2,) current position - extracted as goal from future states
+            current_pos: (2,) current position
             city_coords: (num_cities, 2) city coordinates
             visited: (num_cities,) visited mask
+            starting_city: (2,) starting city position (goal)
             
         Returns:
             Flattened observation vector
         """
         obs = jp.concatenate([
-            current_pos,  # Current position (2) - goal reference in HER
+            current_pos,  # Current position (2)
             city_coords.flatten(),  # All city coords (num_cities * 2)
             visited,  # Visited mask (num_cities)
+            starting_city,  # Starting city (2) - goal for HER
         ])
         return obs
 
