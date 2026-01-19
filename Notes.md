@@ -1,6 +1,6 @@
 # TSP Environment Integration Notes
 
-## Date: 2026-01-15
+## Date: 2026-01-15 (Updated: 2026-01-19)
 
 ### Overview
 
@@ -24,61 +24,49 @@ Integrating a Traveling Salesman Problem (TSP) environment into the scaling-crl 
 
 ### Commit Log
 
-#### [TSP] Add TSP environment implementation and unit tests
-
-- **Commit**: 6c4ab5d
-- **Date**: 2026-01-15
-- **Changes**:
-  - Implemented `envs/tsp.py` with goal-conditioned interface
-  - Created comprehensive test suite (13 tests, all passing)
-  - Added `Notes.md` for tracking implementation
-  - Tests verify: init, reset, step, rewards, termination, JAX compatibility
-
-#### [INTEGRATION] Register TSP environment in training pipeline
-
-- **Commit**: Pending
-- **Date**: 2026-01-15
-- **Changes**:
-  - Modified `train.py` to register TSP environment
-  - Supports configurable city counts (`tsp_10`, `tsp_20`, etc.)
-  - Verified basic initialization works correctly
+| Commit | Date | Description |
+|--------|------|-------------|
+| 6c4ab5d | 2026-01-15 | TSP environment implementation and unit tests |
+| c76b5d2 | 2026-01-15 | Training pipeline integration |
+| 7b10878 | 2026-01-15 | Training configuration scripts |
+| 69ddc60 | 2026-01-15 | Goal-conditioned RL configuration fix |
+| cecb8f2 | 2026-01-19 | TensorBoard logging and training config |
 
 ---
 
 ## Implementation Progress
 
-### Phase 1: Research & Planning ✓
+| Phase | Status |
+|-------|--------|
+| 1. Research & Planning | ✅ Complete |
+| 2. Git Setup | ✅ Complete |
+| 3. Environment Implementation | ✅ Complete |
+| 4. Unit Tests | ✅ Complete (13/13 passing) |
+| 5. Configuration & Optimization | ✅ Complete |
+| 6. Training & Verification | ✅ Complete |
+| 7. Documentation | 🔄 In Progress |
 
-- [x] Analyzed existing environment structure (Ant, Reacher, Humanoid)
-- [x] Designed TSP environment compatible with Brax/JAX
-- [x] Created implementation plan with unit tests
-- [x] Established git branching strategy
+---
 
-### Phase 2: Git Setup ✓
+## Training Results (TSP-20)
 
-- [x] Created feature branch: `feature/tsp-environment`
-- [x] Initial commit with environment implementation (6c4ab5d)
+**Configuration**:
 
-### Phase 3: Environment Implementation ✓
+- Epochs: 41/50 (stopped early)
+- Batch size: 128
+- Network depth: 8 layers
+- Skip connections: 2
 
-- [x] Status: **Completed**
-- [x] Implemented TSP environment class (`envs/tsp.py`)
-- [x] All functionality working: reset, step, rewards, termination
-- [x] JAX/JIT compatible, vmap-able
-- [x] Goal-conditioned interface implemented
-- [x] Integrated with `train.py` (supports `tsp_10`, `tsp_20`, etc.)
+**Performance**:
 
-### Phase 4: Unit Tests ✓
+- Episode reward: -176 → -160 (9% improvement)
+- Training speed: 150-270K steps/second
+- Total env steps: ~42M
 
-- [x] Status: **Completed**
-- [x] Created comprehensive test suite (`tests/test_tsp.py`)
-- [x] All 13 tests passing
-- [x] Coverage: initialization, reset, step, rewards, termination, goal-conditioning, JAX compatibility
+**Monitoring**:
 
-### Phase 5: Configuration & Optimization 🔄
-
-- Status: In progress
-- Next: Run initial training to measure VRAM usage
+- TensorBoard logging enabled
+- View at: <http://localhost:6006>
 
 ---
 
@@ -86,49 +74,26 @@ Integrating a Traveling Salesman Problem (TSP) environment into the scaling-crl 
 
 ### TSP Environment Design
 
-**Formulation**: Goal-conditioned RL
+- **State**: current_pos + city_coords + visited_mask + starting_city
+- **Action**: Continuous (x, y) coordinates → nearest unvisited city
+- **Goal**: Starting city (for HER framework)
+- **Reward**: Dense negative distance + completion bonus
 
-- **State Space**:
-  - Current city position (index)
-  - City coordinates (2D: x, y)
-  - Visited mask (binary array)
-  - Current robot position (x, y)
-  
-- **Action Space**: Continuous (x, y) coordinates
-  - Agent outputs target coordinates
-  - Environment selects nearest unvisited city
-  
-- **Goal**: Return to starting city after visiting all cities
+### Memory Configuration (13GB VRAM)
 
-- **Reward Structure**: Dense rewards
-  - Per-step: Negative distance traveled
-  - Completion bonus: When all cities visited and returned to start
-
-- **Episode Length**: Equals number of cities
-
-### Memory Optimization (13GB VRAM)
-
-- Number of parallel environments: 256 (reduced from typical 512)
-- Actor depth: 8 layers
-- Critic depth: 8 layers
-- Batch size: 256
-- Network width: 256
-
----
-
-## Next Steps
-
-1. Implement TSP environment class
-2. Create comprehensive unit tests
-3. Integrate with training pipeline
-4. Run initial experiments
-5. Monitor and optimize VRAM usage
+- num_envs: 128
+- batch_size: 128
+- actor/critic_depth: 8
+- network_width: 256
+- max_replay_size: 5000
 
 ---
 
 ## Issues & Resolutions
 
-_To be filled as issues arise_
+1. **Brax package bugs**: Fixed contact.py and json.py per README
+2. **Goal dimension mismatch**: Fixed by including starting_city in observation
+3. **TensorBoard logging**: Created custom logger (simple_tb_logger.py)
 
 ---
 
