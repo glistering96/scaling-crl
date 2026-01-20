@@ -101,3 +101,56 @@ Integrating a Traveling Salesman Problem (TSP) environment into the scaling-crl 
 
 - Paper: arXiv:2503.14858
 - Codebase: <https://github.com/wang-kevin3290/scaling-crl>
+
+---
+
+## Goal-Conditioned RL Experiments (2026-01-20)
+
+### Problem Statement
+
+Contrastive RL uses goal-conditioned learning where the critic predicts "reachability" between states. We tried multiple goal representations for TSP.
+
+### Experiments Tried
+
+| Goal | Result | Issue |
+|------|--------|-------|
+| `current_pos` (like Ant) | -1.91 (worse) | Position doesn't capture tour progress |
+| `tour_progress` [visited_ratio, efficiency] | +1.20 (slight) | Monotonic → trivially predictable |
+| `displacement` (movement vector) | Failed | cat_accuracy=0, entropy collapsed |
+| `greedy_improvement` [1-dist/greedy, progress] | Failed | Same metrics collapse |
+
+### Root Cause Analysis
+
+**Fundamental Framework Mismatch:**
+
+| JaxGCRL (Navigation) | TSP |
+|---------------------|-----|
+| Goal = target **position** | Goal = visit **sequence** |
+| Action = (x,y) **coordinates** | Action = **which city** |
+| Continuous state space | Discrete optimization |
+
+The contrastive RL framework is designed for **continuous goal-reaching** (like robot navigation), not **combinatorial optimization** (like TSP).
+
+### Key Observations
+
+1. `categorical_accuracy: 0` - Critic can't distinguish positive/negative pairs
+2. `logits_pos: 0` - No learning signal generated
+3. `sample_entropy: negative` - Policy collapsed to deterministic
+4. `actor/critic_loss: 4.85` - Converged to same value (training collapse)
+
+### Conclusion
+
+To make TSP work with contrastive RL, need fundamental changes:
+
+1. **Discrete action space** - Select city index, not (x,y) coordinates
+2. **Sequence-aware goal** - Goal should capture permutation quality
+3. **Or use different algorithm** - PPO/SAC with tour length reward
+
+---
+
+## Next Steps (TODO)
+
+- [ ] Convert action space from continuous (x,y) to discrete (city index)
+- [ ] Redesign observation for sequence prediction
+- [ ] Test with discrete action contrastive RL (if supported)
+- [ ] Consider alternative: standard RL with dense reward

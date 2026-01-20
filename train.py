@@ -512,33 +512,14 @@ if __name__ == "__main__":
                 backend="positional",
             )
             
-            # TSP obs: current_pos (2) + city_coords (2*n) + visited (n)
-            # Goal: current_pos from future states (where agent will be)
-            args.obs_dim = 2 + 2 * num_cities + num_cities
-            # Goal is current position (first 2 elements) from future states
-            args.goal_start_idx = 0
-            args.goal_end_idx = 2
-
-
-        elif "tsp" in env_id:
-            from envs.tsp import TSP
-            # Parse number of cities from env_id (e.g., "tsp_20" -> 20 cities)
-            if "_" in env_id:
-                num_cities = int(env_id.split("_")[1])
-            else:
-                num_cities = 20
-            
-            env = TSP(
-                num_cities=num_cities,
-                backend="positional",
-            )
-            
-            # TSP obs: current_pos (2) + city_coords (2*n) + visited (n) + starting_city (2)
-            # Total: 4 + 3*n
-            args.obs_dim = 2 + 2 * num_cities + num_cities + 2
-            # Goal is starting city (last 2 elements of observation)
-            args.goal_start_idx = args.obs_dim - 2
-            args.goal_end_idx = args.obs_dim
+            # TSP obs: tour_progress (2) + current_pos (2) + city_coords (2*n) + visited (n) + starting_city (2)
+            # Full obs = 6 + 3*n = 66 for n=20
+            # obs_dim = 64 (excludes tour_progress from state portion)
+            # Goal: tour_progress from future states (indices 0:2)
+            # tour_progress = [visited_ratio, efficiency] - captures tour construction progress
+            args.obs_dim = 2 + 2 * num_cities + num_cities + 2  # = 64 for n=20
+            args.goal_start_idx = 0  # tour_progress starts at index 0
+            args.goal_end_idx = 2  # tour_progress ends at index 2
 
         else:
             raise NotImplementedError
