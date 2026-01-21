@@ -58,20 +58,17 @@ class TSP:
         self.distance_penalty_scale = distance_penalty_scale
         self.backend = backend
         
-        # For compatibility with Brax wrapper, we define action/obs sizes  
-        self._action_size = 2  # (x, y) target coordinates
-        # Observation: tour_progress + current_pos + city_coords + visited + starting_city
-        # Goal = tour_progress from future states (indices 0:2)
-        # tour_progress = [visited_count/n_cities, efficiency]
+        # For discrete action space: select city index directly
+        self._action_size = num_cities  # Discrete: select which city to visit
+        # Observation: goal + current_city_idx + city_coords + visited_mask + action_mask
+        # Goal: [improvement_ratio] - ratio of current tour distance to greedy baseline
         self._observation_size = (
-            2 +  # tour_progress [GOAL extracted from here]
-            2 +  # current position (x, y)
+            1 +  # goal: [improvement_ratio] (1D - removed redundant progress)
+            1 +  # current city index
             2 * num_cities +  # all city coordinates (flattened)
-            num_cities +  # visited mask
-            2  # starting city 
+            num_cities +  # visited mask (1 = visited)
+            num_cities  # action mask (1 = invalid/visited)
         )
-        # Maximum possible distance for efficiency calculation
-        self._max_possible_dist = arena_size * jp.sqrt(2) * num_cities
         
     @property
     def observation_size(self) -> int:
@@ -107,30 +104,26 @@ class TSP:
         current_city_idx = 0
         current_pos = city_coords[0]
         
+        # Compute greedy baseline tour distance
+        greedy_distance = self._compute_greedy_distance(city_coords)
+        
         # Initialize visited mask (first city is visited)
         visited = jp.zeros(self.num_cities, dtype=jp.float32)
         visited = visited.at[0].set(1.0)
         
-        # Starting city serves as goal reference
-        starting_city = city_coords[0]
+        # Action mask: 1 = invalid (can't visit), 0 = valid
+        action_mask = visited.copy()  # Can't revisit already visited cities
         
-        # Compute greedy baseline for this instance
-        greedy_distance = self._compute_greedy_distance(city_coords)
+        # Initial goal signal: [improvement_ratio]
+        # At start: no distance traveled yet, ratio = 0.0
+        goal_signal = jp.array([0.0], dtype=jp.float32)
         
-        # Initial goal signal: [improvement_ratio, normalized_progress]
-        # At start: no improvement (0) and no progress (0)
-        improvement_ratio = jp.float32(0.0)  # Will improve as agent beats greedy
-        normalized_progress = jp.float32(0.0)  # 0% of tour complete
-        goal_signal = jp.array([improvement_ratio, normalized_progress])
-        
-        # Create observation with goal_signal at start
-        obs = self._create_observation(goal_signal, current_pos, city_coords, visited, starting_city)
+        # Create observation for discrete action space
+        obs = self._create_observation(goal_signal, current_city_idx, city_coords, visited, action_mask)
         
         # Create a minimal pipeline state for Brax compatibility
-        # Using a simple dict-like structure
         from collections import namedtuple
         PipelineState = namedtuple('PipelineState', ['step'])
-        pipeline_state = PipelineState(step=jp.float32(0))
         reward, done, zero = jp.zeros(3)
         
         metrics = {
@@ -143,15 +136,14 @@ class TSP:
         
         info = {
             "seed": 0,
-            "city_coords": city_coords,  # Store for step function
+            "city_coords": city_coords,
             "visited": visited,
             "current_pos": current_pos,
             "current_city_idx": current_city_idx,
-            "greedy_distance": greedy_distance,  # Store baseline for comparison
+            "total_distance": jp.float32(0.0),
+            "greedy_distance": greedy_distance,  # Store for later comparison
         }
         
-        # Create a dummy pipeline_state (TSP doesn't use Brax physics)
-        # We'll use a minimal placeholder
         pipeline_state = None
         
         state = State(pipeline_state, obs, reward, done, metrics)
@@ -165,109 +157,92 @@ class TSP:
         
         Args:
             state: Current state
-            action: (2,) array with target (x, y) coordinates
+            action: Scalar city index OR one-hot encoded action (num_cities,)
             
         Returns:
-            Next state after moving to nearest unvisited city
+            Next state after visiting the selected city
         """
         # Extract TSP-specific state from info
         city_coords = state.info["city_coords"]
         visited = state.info["visited"]
         current_pos = state.info["current_pos"]
         current_city_idx = state.info["current_city_idx"]
+        total_distance = state.info["total_distance"]
         
-        # Find nearest unvisited city to action target
-        distances_to_action = jp.linalg.norm(
-            city_coords - action[None, :], axis=1
-        )
+        # Action is logits/softmax from actor (num_cities,)
+        # Take argmax to get selected city index
+        next_city_idx = jp.argmax(action)
         
-        # Mask visited cities with large distance
-        distances_to_action = jp.where(
-            visited > 0.5,
-            jp.full_like(distances_to_action, 1e10),
-            distances_to_action
-        )
+        # Mask invalid actions: if selected city is already visited, pick nearest unvisited
+        is_valid = visited[next_city_idx] < 0.5
         
-        # Select nearest unvisited city
-        next_city_idx = jp.argmin(distances_to_action)
+        # Fallback: find nearest unvisited city if action is invalid
+        distances_from_current = jp.linalg.norm(city_coords - current_pos[None, :], axis=1)
+        masked_distances = jp.where(visited > 0.5, jp.float32(1e10), distances_from_current)
+        fallback_city_idx = jp.argmin(masked_distances)
+        
+        # Use selected city if valid, otherwise fallback
+        next_city_idx = jp.where(is_valid, next_city_idx, fallback_city_idx)
         next_pos = city_coords[next_city_idx]
         
         # Calculate distance traveled
         distance = jp.linalg.norm(next_pos - current_pos)
         
-        # Update visited mask
+        # Update visited mask and total distance
         new_visited = visited.at[next_city_idx].set(1.0)
+        new_total_distance = total_distance + distance
         
         # Check if all cities visited
         all_visited = jp.sum(new_visited) >= self.num_cities
         
-        # Calculate reward
+        # Calculate reward: negative distance + completion bonus
         reward = -distance * self.distance_penalty_scale
-        
-        # Bonus for completing tour (all cities visited)
-        reward = jp.where(
-            all_visited,
-            reward + self.completion_bonus,
-            reward
-        )
+        reward = jp.where(all_visited, reward + self.completion_bonus, reward)
         
         # Episode done when all cities visited
         done = jp.float32(all_visited)
         
+        # Create action mask for next step (visited = invalid)
+        action_mask = new_visited.copy()
+        
+        # Compute goal signal: [improvement_ratio]
+        greedy_distance = state.info["greedy_distance"]
+        # improvement_ratio: our distance / greedy distance (lower is better, <1 means beating greedy)
+        improvement_ratio = new_total_distance / (greedy_distance + 1e-6)
+        goal_signal = jp.array([improvement_ratio], dtype=jp.float32)
+        
+        # Create new observation
+        obs = self._create_observation(goal_signal, next_city_idx, city_coords, new_visited, action_mask)
+        
         # Update metrics
-        total_distance = state.metrics["total_distance"] + distance
         cities_visited = jp.sum(new_visited)
-        
-        # Distance to goal (starting city) for metrics
         dist_to_goal = jp.linalg.norm(next_pos - city_coords[0])
-        
-        # Success: all cities visited and back near start
         success = jp.float32(all_visited & (dist_to_goal < 0.5))
         
         # Update seed for trajectory tracking
-        if "steps" in state.info.keys():
-            seed = state.info["seed"] + jp.where(state.info["steps"], 0, 1)
-        else:
-            seed = state.info["seed"]
+        seed = state.info.get("seed", 0)
+        if "steps" in state.info:
+            seed = seed + jp.where(state.info["steps"], 0, 1)
         
-        # Compute goal signal based on improvement over greedy baseline
-        greedy_distance = state.info["greedy_distance"]
-        # improvement_ratio: how much better than greedy (can be negative if worse)
-        # At tour end, best possible is 1.0 (perfect tour), worst is negative
-        improvement_ratio = jp.clip(1.0 - total_distance / greedy_distance, -1.0, 1.0)
-        # normalized_progress: how far along in the tour
-        normalized_progress = cities_visited / self.num_cities
-        goal_signal = jp.array([improvement_ratio, normalized_progress])
-        
-        # Create new observation with goal_signal at start
-        starting_city = city_coords[0]
-        obs = self._create_observation(goal_signal, next_pos, city_coords, new_visited, starting_city)
-        
-        # Update info (preserve greedy_distance)
         info = {
             "seed": seed,
             "city_coords": city_coords,
             "visited": new_visited,
             "current_pos": next_pos,
             "current_city_idx": next_city_idx,
-            "greedy_distance": greedy_distance,  # Preserve baseline
+            "total_distance": new_total_distance,
+            "greedy_distance": greedy_distance,  # Preserve greedy baseline
         }
         
-        # Update metrics
         metrics = {
-            "total_distance": total_distance,
+            "total_distance": new_total_distance,
             "cities_visited": cities_visited,
             "success": success,
             "current_city_idx": jp.float32(next_city_idx),
             "dist_to_goal": dist_to_goal,
         }
         
-        # Create new state
-        new_state = state.replace(
-            obs=obs,
-            reward=reward,
-            done=done,
-        )
+        new_state = state.replace(obs=obs, reward=reward, done=done)
         new_state.metrics.update(metrics)
         new_state.info.update(info)
         
@@ -349,31 +324,31 @@ class TSP:
     
     def _create_observation(
         self,
-        tour_progress: jax.Array,
-        current_pos: jax.Array,
+        goal_signal: jax.Array,
+        current_city_idx: jax.Array,
         city_coords: jax.Array,
         visited: jax.Array,
-        starting_city: jax.Array
+        action_mask: jax.Array
     ) -> jax.Array:
         """
-        Create observation vector with tour_progress as goal at start.
+        Create observation vector for discrete action space with goal signal.
         
         Args:
-            tour_progress: (2,) [visited_ratio, efficiency] - GOAL for contrastive RL
-            current_pos: (2,) current position
+            goal_signal: (1,) [improvement_ratio]
+            current_city_idx: Scalar, current city index
             city_coords: (num_cities, 2) city coordinates
-            visited: (num_cities,) visited mask
-            starting_city: (2,) starting city position
+            visited: (num_cities,) visited mask (1 = visited)
+            action_mask: (num_cities,) action mask (1 = invalid)
             
         Returns:
-            Flattened observation vector (66 dims for n=20)
+            Flattened observation vector (1 + 1 + 2n + n + n dims)
         """
         obs = jp.concatenate([
-            tour_progress,  # Tour progress (2) - GOAL indices 0:2
-            current_pos,  # Current position (2)
-            city_coords.flatten(),  # All city coords (num_cities * 2)
-            visited,  # Visited mask (num_cities)
-            starting_city,  # Starting city (2)
+            goal_signal.reshape(-1),  # Goal signal (1) - improvement_ratio
+            jp.array([jp.float32(current_city_idx)]).reshape(-1),  # Current city (1)
+            city_coords.reshape(-1),  # All city coords (n * 2)
+            visited.reshape(-1),  # Visited mask (n)
+            action_mask.reshape(-1),  # Action mask (n)
         ])
         return obs
 

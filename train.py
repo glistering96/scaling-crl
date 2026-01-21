@@ -234,6 +234,49 @@ class Actor(nn.Module):
         return mean, log_std
 
 
+class DiscreteActor(nn.Module):
+    """Actor for discrete action spaces (e.g., TSP city selection)."""
+    action_size: int
+    norm_type: str = "layer_norm"
+    network_width: int = 1024
+    network_depth: int = 4
+    skip_connections: int = 0
+    use_relu: int = 0
+
+    @nn.compact
+    def __call__(self, x, action_mask=None):
+        if self.norm_type == "layer_norm":
+            normalize = lambda x: nn.LayerNorm()(x)
+        else:
+            normalize = lambda x: x
+            
+        if self.use_relu:
+            activation = nn.relu
+        else:
+            activation = nn.swish
+
+        lecun_uniform = variance_scaling(1/3, "fan_in", "uniform")
+        bias_init = nn.initializers.zeros
+    
+        # Initial layer
+        x = nn.Dense(self.network_width, kernel_init=lecun_uniform, bias_init=bias_init)(x)
+        x = normalize(x)
+        x = activation(x)
+        
+        # Residual blocks
+        for i in range(self.network_depth // 4):
+            x = residual_block(x, self.network_width, normalize, activation)
+        
+        # Output logits for each action (city)
+        logits = nn.Dense(self.action_size, kernel_init=lecun_uniform, bias_init=bias_init)(x)
+        
+        # Apply action mask: set invalid actions to very negative
+        if action_mask is not None:
+            logits = logits - 1e10 * action_mask
+        
+        return logits
+
+
 @flax.struct.dataclass
 class TrainingState:
     """Contains training state for the learner"""
@@ -512,14 +555,13 @@ if __name__ == "__main__":
                 backend="positional",
             )
             
-            # TSP obs: tour_progress (2) + current_pos (2) + city_coords (2*n) + visited (n) + starting_city (2)
-            # Full obs = 6 + 3*n = 66 for n=20
-            # obs_dim = 64 (excludes tour_progress from state portion)
-            # Goal: tour_progress from future states (indices 0:2)
-            # tour_progress = [visited_ratio, efficiency] - captures tour construction progress
-            args.obs_dim = 2 + 2 * num_cities + num_cities + 2  # = 64 for n=20
-            args.goal_start_idx = 0  # tour_progress starts at index 0
-            args.goal_end_idx = 2  # tour_progress ends at index 2
+            # TSP discrete action: obs = goal(1) + current_city(1) + city_coords(2n) + visited(n) + action_mask(n)
+            # Full obs = 1 + 1 + 4*n = 82 for n=20
+            # Goal: [improvement_ratio] at index 0:1
+            args.obs_dim = 1 + 2 * num_cities + num_cities + num_cities  # = 81 (state without goal)
+            args.goal_start_idx = 0  # Goal starts at index 0
+            args.goal_end_idx = 1    # Goal ends at index 1 (1D goal)
+            args.discrete_action = True  # Flag for discrete actor
 
         else:
             raise NotImplementedError
@@ -556,8 +598,28 @@ if __name__ == "__main__":
 
 
     # Network setup
-    # Actor
-    actor = Actor(action_size=action_size, network_width=args.actor_network_width, network_depth=args.actor_depth, skip_connections=args.actor_skip_connections, use_relu=args.use_relu)
+    # Set default for discrete_action if not set
+    if not hasattr(args, 'discrete_action'):
+        args.discrete_action = False
+    
+    # Actor - use DiscreteActor for discrete action spaces (TSP)
+    if args.discrete_action:
+        actor = DiscreteActor(
+            action_size=action_size, 
+            network_width=args.actor_network_width, 
+            network_depth=args.actor_depth, 
+            skip_connections=args.actor_skip_connections, 
+            use_relu=args.use_relu
+        )
+    else:
+        actor = Actor(
+            action_size=action_size, 
+            network_width=args.actor_network_width, 
+            network_depth=args.actor_depth, 
+            skip_connections=args.actor_skip_connections, 
+            use_relu=args.use_relu
+        )
+    
     actor_state = TrainState.create(
         apply_fn=actor.apply,
         params=actor.init(actor_key, np.ones([1, obs_size])),
@@ -567,8 +629,11 @@ if __name__ == "__main__":
     # Critic
     sa_encoder = SA_encoder(network_width=args.critic_network_width, network_depth=args.critic_depth, skip_connections=args.critic_skip_connections, use_relu=args.use_relu)
     sa_encoder_params = sa_encoder.init(sa_key, np.ones([1, args.obs_dim]), np.ones([1, action_size]))
+    
+    # For discrete actions without goal, use dummy goal of size 1
+    goal_size = max(1, args.goal_end_idx - args.goal_start_idx)
     g_encoder = G_encoder(network_width=args.critic_network_width, network_depth=args.critic_depth, skip_connections=args.critic_skip_connections, use_relu=args.use_relu)
-    g_encoder_params = g_encoder.init(g_key, np.ones([1, args.goal_end_idx - args.goal_start_idx]))
+    g_encoder_params = g_encoder.init(g_key, np.ones([1, goal_size]))
     
     critic_state = TrainState.create(
         apply_fn=None,
@@ -631,8 +696,12 @@ if __name__ == "__main__":
     buffer_state = jax.jit(replay_buffer.init)(buffer_key)
 
     def deterministic_actor_step(training_state, env, env_state, extra_fields):
-        means, _ = actor.apply(training_state.actor_state.params, env_state.obs)
-        actions = nn.tanh( means )
+        if args.discrete_action:
+            logits = actor.apply(training_state.actor_state.params, env_state.obs)
+            actions = logits
+        else:
+            means, _ = actor.apply(training_state.actor_state.params, env_state.obs)
+            actions = nn.tanh( means )
 
         nstate = env.step(env_state, actions)
         state_extras = {x: nstate.info[x] for x in extra_fields}
@@ -646,16 +715,27 @@ if __name__ == "__main__":
         )
     
     def actor_step(training_state, env, env_state, key, extra_fields):
-        means, log_stds = actor.apply(training_state.actor_state.params, env_state.obs)
-        stds = jnp.exp(log_stds)
-        actions = nn.tanh( means + stds * jax.random.normal(key, shape=means.shape, dtype=means.dtype) )
+        if args.discrete_action:
+            # Discrete action: get logits and sample from categorical
+            logits = actor.apply(training_state.actor_state.params, env_state.obs)
+            # Sample action from categorical distribution
+            actions = jax.random.categorical(key, logits)
+            # Also pass logits to env.step (env handles conversion)
+            # For contrastive RL, we pass the one-hot or logits as action
+            actions_for_env = jax.nn.softmax(logits)  # Soft one-hot for env
+        else:
+            # Continuous action: Gaussian sampling
+            means, log_stds = actor.apply(training_state.actor_state.params, env_state.obs)
+            stds = jnp.exp(log_stds)
+            actions = nn.tanh(means + stds * jax.random.normal(key, shape=means.shape, dtype=means.dtype))
+            actions_for_env = actions
 
-        nstate = env.step(env_state, actions)
+        nstate = env.step(env_state, actions_for_env)
         state_extras = {x: nstate.info[x] for x in extra_fields}
         
         return nstate, Transition(
             observation=env_state.obs,
-            action=actions,
+            action=actions_for_env,  # Store action for replay
             reward=nstate.reward,
             discount=1-nstate.done,
             extras={"state_extras": state_extras},
@@ -763,16 +843,29 @@ if __name__ == "__main__":
             obs = transitions.observation           # expected_shape = batch_size, obs_size + goal_size
             state = obs[:, :args.obs_dim]
             future_state = transitions.extras["future_state"]
+            
+            # Extract goal from future state (greedy improvement metrics)
             goal = future_state[:, args.goal_start_idx : args.goal_end_idx]
             observation = jnp.concatenate([state, goal], axis=1)
 
-            means, log_stds = actor.apply(actor_params, observation)
-            stds = jnp.exp(log_stds)
-            x_ts = means + stds * jax.random.normal(key, shape=means.shape, dtype=means.dtype)
-            action = nn.tanh(x_ts)
-            log_prob = jax.scipy.stats.norm.logpdf(x_ts, loc=means, scale=stds)
-            log_prob -= jnp.log((1 - jnp.square(action)) + 1e-6)
-            log_prob = log_prob.sum(-1)           # dimension = B
+            if args.discrete_action:
+                # Discrete action: categorical distribution
+                logits = actor.apply(actor_params, observation)
+                probs = jax.nn.softmax(logits, axis=-1)
+                # Sample action using Gumbel-softmax for differentiability
+                gumbel_noise = jax.random.gumbel(key, shape=logits.shape)
+                action = jax.nn.softmax((logits + gumbel_noise) / 0.1, axis=-1)  # Soft one-hot
+                # Log probability for categorical
+                log_prob = jnp.log(probs.max(axis=-1) + 1e-8)  # Approx entropy
+            else:
+                # Continuous action: Gaussian sampling
+                means, log_stds = actor.apply(actor_params, observation)
+                stds = jnp.exp(log_stds)
+                x_ts = means + stds * jax.random.normal(key, shape=means.shape, dtype=means.dtype)
+                action = nn.tanh(x_ts)
+                log_prob = jax.scipy.stats.norm.logpdf(x_ts, loc=means, scale=stds)
+                log_prob -= jnp.log((1 - jnp.square(action)) + 1e-6)
+                log_prob = log_prob.sum(-1)
 
             sa_encoder_params, g_encoder_params = critic_params["sa_encoder"], critic_params["g_encoder"]
             sa_repr = sa_encoder.apply(sa_encoder_params, state, action)
@@ -823,7 +916,10 @@ if __name__ == "__main__":
             action = transitions.action
             
             sa_repr = sa_encoder.apply(sa_encoder_params, obs, action)
-            g_repr = g_encoder.apply(g_encoder_params, transitions.observation[:, args.obs_dim:])
+            
+            # Extract goal from observation (greedy improvement metrics)
+            goal = transitions.observation[:, args.obs_dim:]
+            g_repr = g_encoder.apply(g_encoder_params, goal)
              
             # InfoNCE
             logits = -jnp.sqrt(jnp.sum((sa_repr[:, None, :] - g_repr[None, :, :]) ** 2, axis=-1))       # shape = BxB
@@ -833,12 +929,16 @@ if __name__ == "__main__":
             logsumexp = jax.nn.logsumexp(logits + 1e-6, axis=1)
             critic_loss += args.logsumexp_penalty_coeff * jnp.mean(logsumexp**2)
 
-            I, correct, logits_pos, logits_neg = jnp.zeros(1), jnp.zeros(1), jnp.zeros(1), jnp.zeros(1)
+            # Compute actual logits for monitoring
+            logits_pos = jnp.mean(jnp.diag(logits))  # positive pair logits (diagonal)
+            logits_neg = jnp.mean(logits - jnp.diag(jnp.diag(logits)))  # negative pair logits (off-diagonal)
+            # Correct prediction: diagonal element is largest in each row
+            correct = jnp.mean(jnp.argmax(logits, axis=1) == jnp.arange(logits.shape[0]))
                 
 
-            return critic_loss, (logsumexp, I, correct, logits_pos, logits_neg)
+            return critic_loss, (logsumexp, correct, logits_pos, logits_neg)
             
-        (loss, (logsumexp, I, correct, logits_pos, logits_neg)), grad = jax.value_and_grad(critic_loss, has_aux=True)(training_state.critic_state.params, transitions, key)
+        (loss, (logsumexp, correct, logits_pos, logits_neg)), grad = jax.value_and_grad(critic_loss, has_aux=True)(training_state.critic_state.params, transitions, key)
         new_critic_state = training_state.critic_state.apply_gradients(grads=grad)
         training_state = training_state.replace(critic_state = new_critic_state)
 

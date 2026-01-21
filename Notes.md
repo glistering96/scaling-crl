@@ -148,9 +148,59 @@ To make TSP work with contrastive RL, need fundamental changes:
 
 ---
 
-## Next Steps (TODO)
+## Feature Branch: tsp-discrete-action
 
-- [ ] Convert action space from continuous (x,y) to discrete (city index)
-- [ ] Redesign observation for sequence prediction
-- [ ] Test with discrete action contrastive RL (if supported)
-- [ ] Consider alternative: standard RL with dense reward
+**Status:** Implementation Complete & Verified Running
+**Date:** 2026-01-20
+
+### Problem
+
+Previous attempts using continuous action space (x,y coordinates) and various goal representations (pos, greedy, tour_progress) failed to learn. The core issue was a mismatch between the inherently discrete nature of TSP (city selection) and the continuous control framework of scaling-crl.
+
+### Solution: Discrete Action Space
+
+Refactored the entire TSP pipeline to use discrete actions:
+
+1. **Environment (`envs/tsp.py`):**
+    - **Action Space:** Changed from Continuous(2) to Discrete(num_cities).
+    - **Observation:** Simplified to `[current_city_idx (1), city_coords (2n), visited_mask (n), action_mask (n)]`. Removed complex goal signals.
+    - **Step Logic:** Accepts `logits` or `index`. Uses `argmax` for deterministic city selection. Handles invalid actions via fallback to nearest unvisited city.
+    - **Goal:** Implicitly defined by the task (visit all cities). Removed explicit goal vector for contrastive learning compatibility (using dummy goal).
+
+2. **Actor (`train.py`):**
+    - **DiscreteActor:** New class outputting `logits` (linear layer) instead of `means, log_stds`.
+    - **Sampling:** Added categorical sampling (Gumbel-Softmax for training, Argmax for eval).
+
+3. **Training Pipeline (`train.py`):**
+    - **Actor Loss:** Updated to handle categorical distribution (log_prob of softmax).
+    - **Critic Loss:** Updated to use dummy goal when `goal_start == goal_end`.
+    - **Evaluation:** Updated `deterministic_actor_step` to handle discrete logits.
+
+### Results
+
+- Training pipeline runs successfully without crashing.
+
+- Evaluation pipeline runs successfully.
+- Next step: Monitor `categorical_accuracy` and `episode_return` to tune hyperparameters for discrete learning.
+
+### Goal Signal Experiments (2026-01-21)
+
+#### 1. 1D Goal Signal (`[improvement_ratio]`)
+
+- **Attempt**: Simplified goal to just `improvement_ratio`, removed deterministic `normalized_progress`.
+- **Result**: `logits_pos ≈ logits_neg` (approx -5.54). `categorical_accuracy ≈ 0.4%` (random).
+- **Analysis**:
+  - Goal values were diverse (1.8 ~ 2.4 across episodes).
+  - However, `G_encoder` mapped these scalar values to indistinguishable 64D vectors.
+  - InfoNCE loss failed to separate positive/negative pairs because all representations collapsed to a similar point.
+
+#### 2. Fundamental Mismatch Identified
+
+- **Ant Environment**: Goal is target (x,y) coordinate. State includes current (x,y). Critic learns "can I reach goal (x,y) from current (x,y)?". State and Goal share the same space.
+- **TSP Environment**: Goal is `improvement_ratio` (scalar quality metric). State is `[visited_mask, current_city, coords]`. State and Goal are in completely disjoint spaces.
+- **Conclusion**: Contrastive learning struggles because the relationship between "current partial tour" and "final improvement ratio" is too abstract and lack shared structure.
+
+### Next Strategy: Hindsight Goal Relabeling
+
+- Use the **actual final tour** (or next city) as the goal.
+- This creates a structural link: "If I take this action, I will end up with *this* tour/city".

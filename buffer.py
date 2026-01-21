@@ -207,8 +207,10 @@ class TrajectoryUniformSamplingQueue():
         future_state = jnp.take(transition.observation, goal_index[:-1], axis=0) #the last goal_index cannot be considered as there is no future.  
         future_action = jnp.take(transition.action, goal_index[:-1], axis=0)
         goal = future_state[:, goal_start_idx : goal_end_idx]
-        future_state = future_state[:, : obs_dim]
-        state = transition.observation[:-1, : obs_dim] #all states are considered
+        # BUGFIX: Extract state AFTER goal, not from index 0
+        # obs layout: [goal(0:goal_end_idx) | state(goal_end_idx:goal_end_idx+obs_dim)]
+        future_state = future_state[:, goal_end_idx : goal_end_idx + obs_dim]
+        state = transition.observation[:-1, goal_end_idx : goal_end_idx + obs_dim]
         new_obs = jnp.concatenate([state, goal], axis=1) 
         # BASICALLY HERE, for each state in the 1000 time-steps, we are creating a new observation by 
         # appending the goal to the state (where the goal is extracted from the future state, which
