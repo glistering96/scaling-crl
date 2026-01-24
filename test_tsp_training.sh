@@ -27,3 +27,22 @@ uv run train.py \
 
 echo ""
 echo "Test completed! Check VRAM usage above."
+
+ uv run train.py \
+  --env_id tsp_20 \
+  --cl_coeff 0.1 \
+  --cl_temperature 0.1 \
+  --cl_update_freq 5 \
+  --num_envs 512 \
+  --batch_size 512 \
+  --num_sgd_batches_per_training_step 5
+
+uv run train.py \
+  --env_id tsp_20 \
+  --cl_coeff 0.1 \
+  --cl_temperature 0.1 \
+  --cl_update_freq 5 \
+  --num_envs 512 \
+  --batch_size 512 \
+  --num_sgd_batches_per_training_step 5 \
+  --no-track

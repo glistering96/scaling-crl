@@ -60,14 +60,15 @@ class TSP:
         
         # For discrete action space: select city index directly
         self._action_size = num_cities  # Discrete: select which city to visit
-        # Observation: goal + current_city_idx + city_coords + visited_mask + action_mask
-        # Goal: [improvement_ratio] - ratio of current tour distance to greedy baseline
+        # Observation: city_coords + action_mask + visited_mask + current_city_idx + visit_order + total_distance
+        # Goal = [visit_order (n), normalized_total_distance (1)] for reward-conditioned GCRL
         self._observation_size = (
-            1 +  # goal: [improvement_ratio] (1D - removed redundant progress)
-            1 +  # current city index
             2 * num_cities +  # all city coordinates (flattened)
+            num_cities +  # action mask (1 = invalid/visited)
             num_cities +  # visited mask (1 = visited)
-            num_cities  # action mask (1 = invalid/visited)
+            1 +  # current city index
+            num_cities +  # visit_order: sequence of visited city indices
+            1  # normalized_total_distance (reward signal for goal conditioning)
         )
         
     @property
@@ -114,12 +115,18 @@ class TSP:
         # Action mask: 1 = invalid (can't visit), 0 = valid
         action_mask = visited.copy()  # Can't revisit already visited cities
         
-        # Initial goal signal: [improvement_ratio]
-        # At start: no distance traveled yet, ratio = 0.0
-        goal_signal = jp.array([0.0], dtype=jp.float32)
+        # Visit order for GCRL goal: track sequence of visited cities
+        # Initialize with -1 (unvisited), then set first city
+        visit_order = jp.full(self.num_cities, -1, dtype=jp.float32)
+        visit_order = visit_order.at[0].set(jp.float32(current_city_idx))  # First visit
+        num_visited = jp.int32(1)
         
-        # Create observation for discrete action space
-        obs = self._create_observation(goal_signal, current_city_idx, city_coords, visited, action_mask)
+        # Total distance for reward-conditioned goal
+        total_distance = jp.float32(0.0)
+        
+        obs = self._create_observation(
+            current_city_idx, city_coords, visited, action_mask, visit_order, total_distance, greedy_distance
+        )
         
         # Create a minimal pipeline state for Brax compatibility
         from collections import namedtuple
@@ -141,7 +148,9 @@ class TSP:
             "current_pos": current_pos,
             "current_city_idx": current_city_idx,
             "total_distance": jp.float32(0.0),
-            "greedy_distance": greedy_distance,  # Store for later comparison
+            "greedy_distance": greedy_distance,
+            "visit_order": visit_order,  # Track visit sequence for Goal
+            "num_visited": num_visited,  # Track how many cities visited
         }
         
         pipeline_state = None
@@ -168,6 +177,9 @@ class TSP:
         current_pos = state.info["current_pos"]
         current_city_idx = state.info["current_city_idx"]
         total_distance = state.info["total_distance"]
+        greedy_distance = state.info["greedy_distance"]
+        visit_order = state.info["visit_order"]
+        num_visited = state.info["num_visited"]
         
         # Action is logits/softmax from actor (num_cities,)
         # Take argmax to get selected city index
@@ -205,14 +217,14 @@ class TSP:
         # Create action mask for next step (visited = invalid)
         action_mask = new_visited.copy()
         
-        # Compute goal signal: [improvement_ratio]
-        greedy_distance = state.info["greedy_distance"]
-        # improvement_ratio: our distance / greedy distance (lower is better, <1 means beating greedy)
-        improvement_ratio = new_total_distance / (greedy_distance + 1e-6)
-        goal_signal = jp.array([improvement_ratio], dtype=jp.float32)
+        # Update visit order: add newly visited city at next position
+        new_visit_order = visit_order.at[num_visited].set(jp.float32(next_city_idx))
+        new_num_visited = num_visited + 1
         
         # Create new observation
-        obs = self._create_observation(goal_signal, next_city_idx, city_coords, new_visited, action_mask)
+        obs = self._create_observation(
+            next_city_idx, city_coords, new_visited, action_mask, new_visit_order, new_total_distance, greedy_distance
+        )
         
         # Update metrics
         cities_visited = jp.sum(new_visited)
@@ -231,7 +243,9 @@ class TSP:
             "current_pos": next_pos,
             "current_city_idx": next_city_idx,
             "total_distance": new_total_distance,
-            "greedy_distance": greedy_distance,  # Preserve greedy baseline
+            "greedy_distance": greedy_distance,
+            "visit_order": new_visit_order,
+            "num_visited": new_num_visited,
         }
         
         metrics = {
@@ -324,31 +338,44 @@ class TSP:
     
     def _create_observation(
         self,
-        goal_signal: jax.Array,
         current_city_idx: jax.Array,
         city_coords: jax.Array,
         visited: jax.Array,
-        action_mask: jax.Array
+        action_mask: jax.Array,
+        visit_order: jax.Array,
+        total_distance: jax.Array,
+        greedy_distance: jax.Array
     ) -> jax.Array:
         """
-        Create observation vector for discrete action space with goal signal.
+        Create observation vector for discrete action space.
         
         Args:
-            goal_signal: (1,) [improvement_ratio]
             current_city_idx: Scalar, current city index
             city_coords: (num_cities, 2) city coordinates
             visited: (num_cities,) visited mask (1 = visited)
             action_mask: (num_cities,) action mask (1 = invalid)
+            visit_order: (num_cities,) sequence of visited city indices (-1 = unvisited)
+            total_distance: Scalar, cumulative tour distance
+            greedy_distance: Scalar, greedy baseline for normalization
             
         Returns:
-            Flattened observation vector (1 + 1 + 2n + n + n dims)
+            Flattened observation vector (2n + n + n + 1 + n + 1 dims)
         """
+        # Normalize visit_order: -1 -> 0, city indices -> (idx + 1) / num_cities
+        # This keeps values in [0, 1] range for neural network
+        normalized_visit_order = (visit_order + 1) / self.num_cities
+        
+        # Normalize total_distance by greedy_distance to get ~[0, 2] range
+        # Lower is better: 0.5 means half of greedy, 1.0 means equal to greedy, 2.0 means twice greedy
+        normalized_distance = total_distance / (greedy_distance + 1e-6)
+        
         obs = jp.concatenate([
-            goal_signal.reshape(-1),  # Goal signal (1) - improvement_ratio
-            jp.array([jp.float32(current_city_idx)]).reshape(-1),  # Current city (1)
             city_coords.reshape(-1),  # All city coords (n * 2)
-            visited.reshape(-1),  # Visited mask (n)
             action_mask.reshape(-1),  # Action mask (n)
+            visited.reshape(-1),  # Visited mask (n)
+            jp.array([jp.float32(current_city_idx)]).reshape(-1),  # Current city (1)
+            normalized_visit_order.reshape(-1),  # Visit order sequence (n)
+            jp.array([normalized_distance]).reshape(-1),  # Normalized distance (1) - REWARD SIGNAL
         ])
         return obs
 

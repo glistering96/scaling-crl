@@ -23,6 +23,7 @@ from brax.io import html
 
 from evaluator import CrlEvaluator
 from buffer import TrajectoryUniformSamplingQueue
+from models_tsp import TSPEncoder, batch_augment_tsp_obs, TSPActorHead, TSPCriticHead, TSPGoalEncoder
 
 @dataclass
 class Args:
@@ -60,14 +61,18 @@ class Args:
     batch_size: int = 256
     gamma: float = 0.99
     logsumexp_penalty_coeff: float = 0.1
+    cl_coeff: float = 0.1
+    cl_temperature: float = 0.1
+    cl_update_freq: int = 5 # Update CL every 5 steps by default
+    reward_weight_beta: float = 1.0  # Weight for environment reward in Q-value: Q = -dist + beta * reward
 
     max_replay_size: int = 10000
     min_replay_size: int = 1000
     
     unroll_length: int  = 62
 
-    critic_network_width: int = 256
-    actor_network_width: int = 256
+    critic_network_width: int = 128
+    actor_network_width: int = 128
     actor_depth: int = 4
     critic_depth: int = 4
     actor_skip_connections: int = 0 # 0 for no skip connections, >= 0 means the frequency of skip connections (every N layers)
@@ -76,7 +81,7 @@ class Args:
     num_episodes_per_env: int = 1 #recommended to keep at 1
     training_steps_multiplier: int = 1 #recommended to keep at 1
     use_all_batches: int = 0 # recommended to keep at 0
-    num_sgd_batches_per_training_step: int = 800
+    num_sgd_batches_per_training_step: int = 10
     
     eval_actor: int = 0 # recommended to keep at 0
     # if 0, use deterministic actor for evaluation
@@ -285,6 +290,7 @@ class TrainingState:
     actor_state: TrainState
     critic_state: TrainState
     alpha_state: TrainState
+    encoder_state: TrainState = None
 
 class Transition(NamedTuple):
     """Container for a transition"""
@@ -555,12 +561,12 @@ if __name__ == "__main__":
                 backend="positional",
             )
             
-            # TSP discrete action: obs = goal(1) + current_city(1) + city_coords(2n) + visited(n) + action_mask(n)
-            # Full obs = 1 + 1 + 4*n = 82 for n=20
-            # Goal: [improvement_ratio] at index 0:1
-            args.obs_dim = 1 + 2 * num_cities + num_cities + num_cities  # = 81 (state without goal)
-            args.goal_start_idx = 0  # Goal starts at index 0
-            args.goal_end_idx = 1    # Goal ends at index 1 (1D goal)
+            # TSP discrete action: coords(2n) + action_mask(n) + visited_mask(n) + current_city(1) + visit_order(n) + distance(1)
+            # Full obs = 40 + 20 + 20 + 1 + 20 + 1 = 102 for TSP-20
+            # Goal: [visit_order (n), normalized_distance (1)] at indices 81:102
+            args.obs_dim = 2 * num_cities + num_cities + num_cities + 1 + num_cities + 1  # = 102
+            args.goal_start_idx = args.obs_dim - num_cities - 1  # = 81 (visit_order start)
+            args.goal_end_idx = args.obs_dim                     # = 102 (includes distance)
             args.discrete_action = True  # Flag for discrete actor
 
         else:
@@ -598,54 +604,118 @@ if __name__ == "__main__":
 
 
     # Network setup
-    # Set default for discrete_action if not set
-    if not hasattr(args, 'discrete_action'):
-        args.discrete_action = False
-    
-    # Actor - use DiscreteActor for discrete action spaces (TSP)
-    if args.discrete_action:
-        actor = DiscreteActor(
-            action_size=action_size, 
-            network_width=args.actor_network_width, 
-            network_depth=args.actor_depth, 
-            skip_connections=args.actor_skip_connections, 
-            use_relu=args.use_relu
+    encoder_state = None
+    if "tsp" in args.env_id:
+        print("Initializing TSP Transformer Architecture...", flush=True)
+        num_cities = int(args.env_id.split("_")[1]) if "_" in args.env_id else 20
+        
+        # Encoder
+        tsp_encoder = TSPEncoder(num_cities=num_cities)
+        dummy_obs = jnp.zeros((1, obs_size))
+        # Pass rngs for init
+        encoder_params = tsp_encoder.init({'params': actor_key, 'dropout': actor_key}, dummy_obs)
+        # Apply without dropout for shape inference/init
+        node_embeds, graph_embed = tsp_encoder.apply(encoder_params, dummy_obs, train=False)
+        
+        encoder_state = TrainState.create(
+            apply_fn=tsp_encoder.apply,
+            params=encoder_params,
+            tx=optax.adam(learning_rate=args.critic_lr)
         )
-    else:
-        actor = Actor(
-            action_size=action_size, 
-            network_width=args.actor_network_width, 
-            network_depth=args.actor_depth, 
-            skip_connections=args.actor_skip_connections, 
-            use_relu=args.use_relu
-        )
-    
-    actor_state = TrainState.create(
-        apply_fn=actor.apply,
-        params=actor.init(actor_key, np.ones([1, obs_size])),
-        tx=optax.adam(learning_rate=args.actor_lr)
-    )
 
-    # Critic
-    sa_encoder = SA_encoder(network_width=args.critic_network_width, network_depth=args.critic_depth, skip_connections=args.critic_skip_connections, use_relu=args.use_relu)
-    sa_encoder_params = sa_encoder.init(sa_key, np.ones([1, args.obs_dim]), np.ones([1, action_size]))
-    
-    # For discrete actions without goal, use dummy goal of size 1
-    goal_size = max(1, args.goal_end_idx - args.goal_start_idx)
-    g_encoder = G_encoder(network_width=args.critic_network_width, network_depth=args.critic_depth, skip_connections=args.critic_skip_connections, use_relu=args.use_relu)
-    g_encoder_params = g_encoder.init(g_key, np.ones([1, goal_size]))
-    
-    critic_state = TrainState.create(
-        apply_fn=None,
-        params={
-            "sa_encoder": sa_encoder_params, 
-            "g_encoder": g_encoder_params
+        # Actor
+        actor = TSPActorHead()
+        actor_params = actor.init(actor_key, node_embeds)
+        actor_state = TrainState.create(
+            apply_fn=actor.apply,
+            params=actor_params,
+            tx=optax.adam(learning_rate=args.actor_lr)
+        )
+        
+        # Critic
+        # Need dummy action for init
+        dummy_action = jnp.zeros((1, num_cities)) 
+        critic_head = TSPCriticHead(hidden_dim=args.critic_network_width)
+        critic_head_params = critic_head.init(sa_key, node_embeds, graph_embed, dummy_action)
+        
+        # Goal Encoder - uses node embeddings ordered by visit_order + distance
+        # This preserves geometry information and allows generalization
+        g_encoder = TSPGoalEncoder(hidden_dim=args.critic_network_width)
+        # Goal = [visit_order (num_cities), normalized_distance (1)] = num_cities + 1 dims
+        dummy_goal = jnp.zeros((1, num_cities + 1))
+        g_encoder_params = g_encoder.init(g_key, node_embeds, dummy_goal)
+        
+        # We reuse "sa_encoder" key for the critic head to avoid changing TrainingState structure too much,
+        # or we could add "critic_head" key. Let's use "sa_encoder" as "critic_head".
+        critic_state = TrainState.create(
+            apply_fn=None,
+            params={
+                "sa_encoder": critic_head_params, 
+                "g_encoder": g_encoder_params
             },
-        tx=optax.adam(learning_rate=args.critic_lr),
-    )
+            tx=optax.adam(learning_rate=args.critic_lr),
+        )
+        
+        # For compatibility with existing loop which might access sa_encoder from global scope
+        sa_encoder = critic_head 
+        
+    else: 
+        # Set default for discrete_action if not set
+        if not hasattr(args, 'discrete_action'):
+            args.discrete_action = False
+        
+        # Actor - use DiscreteActor for discrete action spaces (TSP)
+        if args.discrete_action:
+            actor = DiscreteActor(
+                action_size=action_size, 
+                network_width=args.actor_network_width, 
+                network_depth=args.actor_depth, 
+                skip_connections=args.actor_skip_connections, 
+                use_relu=args.use_relu
+            )
+        else:
+            actor = Actor(
+                action_size=action_size, 
+                network_width=args.actor_network_width, 
+                network_depth=args.actor_depth, 
+                skip_connections=args.actor_skip_connections, 
+                use_relu=args.use_relu
+            )
+        
+        print(f"DEBUG: Initializing Actor with obs_size={obs_size}", flush=True)
+        actor_state = TrainState.create(
+            apply_fn=actor.apply,
+            params=actor.init(actor_key, np.ones([1, obs_size])),
+            tx=optax.adam(learning_rate=args.actor_lr)
+        )
+
+        # Critic
+        sa_encoder = SA_encoder(network_width=args.critic_network_width, network_depth=args.critic_depth, skip_connections=args.critic_skip_connections, use_relu=args.use_relu)
+        sa_encoder_params = sa_encoder.init(sa_key, np.ones([1, args.obs_dim]), np.ones([1, action_size]))
+        
+        # For discrete actions without goal, use dummy goal of size 1
+        goal_size = max(1, args.goal_end_idx - args.goal_start_idx)
+        g_encoder = G_encoder(network_width=args.critic_network_width, network_depth=args.critic_depth, skip_connections=args.critic_skip_connections, use_relu=args.use_relu)
+        g_encoder_params = g_encoder.init(g_key, np.ones([1, goal_size]))
+        
+        critic_state = TrainState.create(
+            apply_fn=None,
+            params={
+                "sa_encoder": sa_encoder_params, 
+                "g_encoder": g_encoder_params
+                },
+            tx=optax.adam(learning_rate=args.critic_lr),
+        )
 
     # Entropy coefficient
-    target_entropy = -args.entropy_param * action_size # action_size = 8 for ant, 17 for humanoid, etc
+    if args.discrete_action or (training_state.encoder_state is not None):
+        # For discrete action, target entropy is positive and scales with log(action_size).
+        # Max entropy is log(action_size).
+        # We use alpha * (target_entropy - H) where H = -log_prob.
+        # To avoid collapse, target_entropy should be reasonably high.
+        target_entropy = args.entropy_param * jnp.log(action_size)
+    else:
+        target_entropy = -args.entropy_param * action_size # original logic for continuous
     log_alpha = jnp.asarray(0.0, dtype=jnp.float32)
     alpha_state = TrainState.create(
         apply_fn=None,
@@ -660,6 +730,7 @@ if __name__ == "__main__":
         actor_state=actor_state,
         critic_state=critic_state,
         alpha_state=alpha_state,
+        encoder_state=encoder_state,
     )
 
     #Replay Buffer
@@ -696,7 +767,11 @@ if __name__ == "__main__":
     buffer_state = jax.jit(replay_buffer.init)(buffer_key)
 
     def deterministic_actor_step(training_state, env, env_state, extra_fields):
-        if args.discrete_action:
+        if training_state.encoder_state is not None:
+             node_embeddings, _ = training_state.encoder_state.apply_fn(training_state.encoder_state.params, env_state.obs, train=False)
+             logits = training_state.actor_state.apply_fn(training_state.actor_state.params, node_embeddings)
+             actions = logits
+        elif args.discrete_action:
             logits = actor.apply(training_state.actor_state.params, env_state.obs)
             actions = logits
         else:
@@ -715,7 +790,16 @@ if __name__ == "__main__":
         )
     
     def actor_step(training_state, env, env_state, key, extra_fields):
-        if args.discrete_action:
+        if training_state.encoder_state is not None:
+             # TSP Logic with Shared Encoder
+             # apply_fn for encoder expects (obs, train=bool)
+             node_embeddings, _ = training_state.encoder_state.apply_fn(training_state.encoder_state.params, env_state.obs, train=False)
+             # apply_fn for actor head expects (node_embeddings)
+             logits = training_state.actor_state.apply_fn(training_state.actor_state.params, node_embeddings)
+             
+             actions = jax.random.categorical(key, logits)
+             actions_for_env = jax.nn.softmax(logits)
+        elif args.discrete_action:
             # Discrete action: get logits and sample from categorical
             logits = actor.apply(training_state.actor_state.params, env_state.obs)
             # Sample action from categorical distribution
@@ -809,6 +893,18 @@ if __name__ == "__main__":
 
         (env_state, _), data = jax.lax.scan(f, (env_state, key), (), length=args.unroll_length)
 
+        # Calculate future cumulative reward for prioritized replay
+        # data.reward shape: (unroll_length, num_envs)
+        rewards = data.reward
+        # Reverse cumsum along axis 0 (time) to get sum from t to end
+        future_cumsum = jnp.cumsum(rewards[::-1], axis=0)[::-1]
+        
+        # Add to extras
+        # We need to create a new dictionary for extras because it might be frozen/immutable
+        extras = data.extras.copy()
+        extras["future_cumsum_reward"] = future_cumsum
+        data = data._replace(extras=extras)
+
         buffer_state = replay_buffer.insert(buffer_state, data)
         return env_state, buffer_state
 
@@ -839,7 +935,7 @@ if __name__ == "__main__":
             lambda x: x[:actor_batch_size], 
             transitions
         )
-        def actor_loss(actor_params, critic_params, log_alpha, transitions, key):
+        def actor_loss(actor_params, critic_params, log_alpha, encoder_params, transitions, key):
             obs = transitions.observation           # expected_shape = batch_size, obs_size + goal_size
             state = obs[:, :args.obs_dim]
             future_state = transitions.extras["future_state"]
@@ -848,15 +944,71 @@ if __name__ == "__main__":
             goal = future_state[:, args.goal_start_idx : args.goal_end_idx]
             observation = jnp.concatenate([state, goal], axis=1)
 
-            if args.discrete_action:
+            if encoder_params is not None:
+                # TSP Logic
+                # Use encoder to get embeddings
+                # We stop gradient to encoder here (critic updates encoder)
+                # Pass just 'state' (Dim 81) or 'observation' (Dim 102)?
+                # TSPEncoder expects ObsDim structure at the beginning. 'state' is cleaner.
+                node_embeddings, graph_embedding = training_state.encoder_state.apply_fn(encoder_params, state, train=False)
+                node_embeddings = jax.lax.stop_gradient(node_embeddings)
+                
+                # Apply Actor Head
+                logits = training_state.actor_state.apply_fn(actor_params, node_embeddings)
+                
+                probs = jax.nn.softmax(logits, axis=-1)
+                gumbel_noise = jax.random.gumbel(key, shape=logits.shape)
+                action = jax.nn.softmax((logits + gumbel_noise) / 0.1, axis=-1)
+                
+                # Correct log_prob for Gumbel-Softmax or sampled actions:
+                # Use the log-prob of the specific action chosen (soft or hard).
+                log_prob = jnp.sum(action * jax.nn.log_softmax(logits, axis=-1), axis=-1)
+                
+                # Q-value
+                # Critic needs full embeddings + Action
+                # Re-compute embeddings for Critic with gradient? Or reuse stop-gradient ones?
+                # Critic update handles its own gradients. Ideally we use the same embeddings.
+                # Here we serve purely to calculate Loss = alpha * log_pi - Q
+                
+                # SA_encoder for TSP is TSPCriticHead
+                # TSPCriticHead(node_embeds, graph_embed, action)
+                sa_encoder_params, g_encoder_params = critic_params["sa_encoder"], critic_params["g_encoder"]
+                
+                # Note: node_embeddings are stopped gradient. 
+                # This means Q-value gradients flow into Action -> Actor Params. Correct.
+                sa_repr = sa_encoder.apply(sa_encoder_params, node_embeddings, graph_embedding, action) # Returns 'x' (64 dim) not separate sa_repr
+                
+                # For TSPGoalEncoder, we need future_state node_embeddings and visit_order
+                # visit_order is the goal extracted from future_state
+                visit_order = transitions.observation[:, args.obs_dim:]  # (B, N+1) includes normalized_distance
+                
+                # Get node embeddings for future_state
+                future_node_embeddings, _ = training_state.encoder_state.apply_fn(encoder_params, future_state, train=False)
+                future_node_embeddings = jax.lax.stop_gradient(future_node_embeddings)
+                
+                g_repr = g_encoder.apply(g_encoder_params, future_node_embeddings, visit_order)
+                
+                # Q-value: distance to goal representation + reward bonus for reaching that goal
+                # future_cumsum_reward is the cumulative reward from current state to goal state
+                # For TSP: reward = -distance, so higher (less negative) cumsum_reward = shorter path
+                future_reward = transitions.extras["future_cumsum_reward"]  # (B,) negative values
+                qf_pi = -jnp.sqrt(jnp.sum((sa_repr - g_repr) ** 2, axis=-1)) + args.reward_weight_beta * future_reward
+
+            elif args.discrete_action:
                 # Discrete action: categorical distribution
                 logits = actor.apply(actor_params, observation)
                 probs = jax.nn.softmax(logits, axis=-1)
                 # Sample action using Gumbel-softmax for differentiability
                 gumbel_noise = jax.random.gumbel(key, shape=logits.shape)
                 action = jax.nn.softmax((logits + gumbel_noise) / 0.1, axis=-1)  # Soft one-hot
-                # Log probability for categorical
-                log_prob = jnp.log(probs.max(axis=-1) + 1e-8)  # Approx entropy
+                # Correct log_prob for discrete actions
+                log_prob = jnp.sum(action * jax.nn.log_softmax(logits, axis=-1), axis=-1)
+
+                sa_encoder_params, g_encoder_params = critic_params["sa_encoder"], critic_params["g_encoder"]
+                sa_repr = sa_encoder.apply(sa_encoder_params, state, action)
+                g_repr = g_encoder.apply(g_encoder_params, goal)
+
+                qf_pi = -jnp.sqrt(jnp.sum((sa_repr - g_repr) ** 2, axis=-1))
             else:
                 # Continuous action: Gaussian sampling
                 means, log_stds = actor.apply(actor_params, observation)
@@ -867,12 +1019,12 @@ if __name__ == "__main__":
                 log_prob -= jnp.log((1 - jnp.square(action)) + 1e-6)
                 log_prob = log_prob.sum(-1)
 
-            sa_encoder_params, g_encoder_params = critic_params["sa_encoder"], critic_params["g_encoder"]
-            sa_repr = sa_encoder.apply(sa_encoder_params, state, action)
-            g_repr = g_encoder.apply(g_encoder_params, goal)
-
-            qf_pi = -jnp.sqrt(jnp.sum((sa_repr - g_repr) ** 2, axis=-1))
-
+                sa_encoder_params, g_encoder_params = critic_params["sa_encoder"], critic_params["g_encoder"]
+                sa_repr = sa_encoder.apply(sa_encoder_params, state, action)
+                g_repr = g_encoder.apply(g_encoder_params, goal)
+    
+                qf_pi = -jnp.sqrt(jnp.sum((sa_repr - g_repr) ** 2, axis=-1))
+    
             if args.disable_entropy:
                 actor_loss = -jnp.mean(qf_pi)
             else:
@@ -885,7 +1037,16 @@ if __name__ == "__main__":
             alpha_loss = alpha * jnp.mean(jax.lax.stop_gradient(-log_prob - target_entropy))
             return jnp.mean(alpha_loss)
         
-        (actorloss, log_prob), actor_grad = jax.value_and_grad(actor_loss, has_aux=True)(training_state.actor_state.params, training_state.critic_state.params, training_state.alpha_state.params['log_alpha'], transitions, key)
+        encoder_params_arg = training_state.encoder_state.params if training_state.encoder_state else None
+        
+        (actorloss, log_prob), actor_grad = jax.value_and_grad(actor_loss, has_aux=True)(
+            training_state.actor_state.params, 
+            training_state.critic_state.params, 
+            training_state.alpha_state.params['log_alpha'], 
+            encoder_params_arg,
+            transitions, 
+            key
+        )
         new_actor_state = training_state.actor_state.apply_gradients(grads=actor_grad)
 
         alphaloss, alpha_grad = jax.value_and_grad(alpha_loss)(training_state.alpha_state.params, log_prob)
@@ -909,25 +1070,104 @@ if __name__ == "__main__":
             lambda x: x[:critic_batch_size], 
             transitions
         )
-        def critic_loss(critic_params, transitions, key):
+        def critic_loss(critic_params, encoder_params, transitions, key, gradient_steps):
             sa_encoder_params, g_encoder_params = critic_params["sa_encoder"], critic_params["g_encoder"]
             
             obs = transitions.observation[:, :args.obs_dim]
             action = transitions.action
             
-            sa_repr = sa_encoder.apply(sa_encoder_params, obs, action)
-            
-            # Extract goal from observation (greedy improvement metrics)
-            goal = transitions.observation[:, args.obs_dim:]
-            g_repr = g_encoder.apply(g_encoder_params, goal)
-             
-            # InfoNCE
-            logits = -jnp.sqrt(jnp.sum((sa_repr[:, None, :] - g_repr[None, :, :]) ** 2, axis=-1))       # shape = BxB
+            if encoder_params is not None:
+                # TSP Logic
+                key, cl_key, dp_key1, dp_key2 = jax.random.split(key, 4)
+                
+                # 1. RL Loss
+                # Get embeddings (with gradient)
+                node_embeddings, graph_embedding = training_state.encoder_state.apply_fn(encoder_params, obs, train=True, rngs={'dropout': dp_key1})
+                
+                # SA Representation
+                sa_repr = sa_encoder.apply(sa_encoder_params, node_embeddings, graph_embedding, action)
+                
+                # Goal Representation
+                # Goal is the visit_order from future state, appended after current state
+                # transitions.observation = [state(obs_dim), goal(visit_order)]
+                visit_order = transitions.observation[:, args.obs_dim:]  # (B, N) normalized visit_order
+                
+                # For TSPGoalEncoder, we need node_embeddings for the future state
+                # Use future_state to compute its node embeddings
+                future_state = transitions.extras['future_state']  # (B, obs_dim)
+                future_node_embeddings, _ = training_state.encoder_state.apply_fn(
+                    encoder_params, future_state, train=True, rngs={'dropout': dp_key1}
+                )
+                
+                # Goal encoder takes future node embeddings and visit_order
+                g_repr = g_encoder.apply(g_encoder_params, future_node_embeddings, visit_order)
+                
+                # Logits (Distance)
+                logits = -jnp.sqrt(jnp.sum((sa_repr[:, None, :] - g_repr[None, :, :]) ** 2, axis=-1))
+
+                # 2. Contrastive Learning Loss (Auxiliary)
+                # Compute CL loss only if step % cl_update_freq == 0
+                def compute_cl_loss():
+                    # Augment observation
+                    num_cities = (args.obs_dim - 1) // 4
+                    aug_obs = batch_augment_tsp_obs(obs, cl_key, num_cities)
+                    
+                    # Encoder on Aug View
+                    node_embeddings_aug, _ = training_state.encoder_state.apply_fn(encoder_params, aug_obs, train=True, rngs={'dropout': dp_key2})
+                    
+                    # Flatten to (batch * num_cities, embed_dim) for node-level contrast
+                    z = node_embeddings.reshape(-1, node_embeddings.shape[-1])
+                    z_aug = node_embeddings_aug.reshape(-1, node_embeddings_aug.shape[-1])
+                    
+                    # Normalize
+                    z = z / (jnp.linalg.norm(z, axis=-1, keepdims=True) + 1e-6)
+                    z_aug = z_aug / (jnp.linalg.norm(z_aug, axis=-1, keepdims=True) + 1e-6)
+                    
+                    # Similarity Matrix (M x M)
+                    sim_matrix = jnp.dot(z, z_aug.T) / args.cl_temperature
+                    
+                    # Labels: Identity (Node i matches Node i in Augmented view)
+                    labels = jnp.arange(sim_matrix.shape[0])
+                    loss = jnp.mean(optax.softmax_cross_entropy(logits=sim_matrix, labels=jax.nn.one_hot(labels, sim_matrix.shape[0])))
+                    return loss
+
+                # Use jax.lax.cond for conditional execution
+                should_update_cl = (gradient_steps % args.cl_update_freq) == 0
+                cl_loss = jax.lax.cond(
+                    should_update_cl,
+                    lambda _: compute_cl_loss(),
+                    lambda _: 0.0,
+                    operand=None
+                )
+                
+            else:
+                sa_repr = sa_encoder.apply(sa_encoder_params, obs, action)
+                
+                # Extract goal from observation (greedy improvement metrics)
+                goal = transitions.observation[:, args.obs_dim:]
+                g_repr = g_encoder.apply(g_encoder_params, goal)
+                 
+                # InfoNCE
+                logits = -jnp.sqrt(jnp.sum((sa_repr[:, None, :] - g_repr[None, :, :]) ** 2, axis=-1))       # shape = BxB
+                cl_loss = 0.0
+                
+
+                
+                # Extract goal from observation (greedy improvement metrics)
+                goal = transitions.observation[:, args.obs_dim:]
+                g_repr = g_encoder.apply(g_encoder_params, goal)
+                 
+                # InfoNCE
+                logits = -jnp.sqrt(jnp.sum((sa_repr[:, None, :] - g_repr[None, :, :]) ** 2, axis=-1))       # shape = BxB
+                cl_loss = 0.0
+
             critic_loss = -jnp.mean(jnp.diag(logits) - jax.nn.logsumexp(logits, axis=1))
 
             # logsumexp regularisation
             logsumexp = jax.nn.logsumexp(logits + 1e-6, axis=1)
             critic_loss += args.logsumexp_penalty_coeff * jnp.mean(logsumexp**2)
+            
+            total_loss = critic_loss + args.cl_coeff * cl_loss
 
             # Compute actual logits for monitoring
             logits_pos = jnp.mean(jnp.diag(logits))  # positive pair logits (diagonal)
@@ -935,19 +1175,41 @@ if __name__ == "__main__":
             # Correct prediction: diagonal element is largest in each row
             correct = jnp.mean(jnp.argmax(logits, axis=1) == jnp.arange(logits.shape[0]))
                 
+            return total_loss, (logsumexp, correct, logits_pos, logits_neg, critic_loss, cl_loss)
+        
+        encoder_params_arg = training_state.encoder_state.params if training_state.encoder_state else None
+        
+        # Differentiate wrt (critic_params, encoder_params)
+        # We pass a tuple/list to arg 0 of value_and_grad?
+        # jax.value_and_grad(f)(x, y) differentiates wrt x.
+        # If we want both, we wrap them.
+        
+        if training_state.encoder_state is not None:
+             def loss_wrapper(params_tuple, transitions, key):
+                 c_params, e_params = params_tuple
+                 return critic_loss(c_params, e_params, transitions, key, training_state.gradient_steps)
+                 
+             params_tuple = (training_state.critic_state.params, training_state.encoder_state.params)
+             (loss, aux), grads_tuple = jax.value_and_grad(loss_wrapper, has_aux=True)(params_tuple, transitions, key)
+             critic_grad, encoder_grad = grads_tuple
+             
+             new_critic_state = training_state.critic_state.apply_gradients(grads=critic_grad)
+             new_encoder_state = training_state.encoder_state.apply_gradients(grads=encoder_grad)
+             training_state = training_state.replace(critic_state=new_critic_state, encoder_state=new_encoder_state)
+        else:
+             (loss, aux), grad = jax.value_and_grad(critic_loss, has_aux=True)(training_state.critic_state.params, None, transitions, key, training_state.gradient_steps)
+             new_critic_state = training_state.critic_state.apply_gradients(grads=grad)
+             training_state = training_state.replace(critic_state = new_critic_state)
 
-            return critic_loss, (logsumexp, correct, logits_pos, logits_neg)
-            
-        (loss, (logsumexp, correct, logits_pos, logits_neg)), grad = jax.value_and_grad(critic_loss, has_aux=True)(training_state.critic_state.params, transitions, key)
-        new_critic_state = training_state.critic_state.apply_gradients(grads=grad)
-        training_state = training_state.replace(critic_state = new_critic_state)
+        (logsumexp, correct, logits_pos, logits_neg, critic_loss_val, cl_loss_val) = aux
 
         metrics = {
             "categorical_accuracy": jnp.mean(correct),
             "logits_pos": logits_pos,
             "logits_neg": logits_neg,
             "logsumexp": logsumexp.mean(),
-            "critic_loss": loss,
+            "critic_loss": critic_loss_val,
+            "cl_loss": cl_loss_val,
         }
 
         return training_state, metrics
@@ -1165,8 +1427,17 @@ if __name__ == "__main__":
             """Renders the policy and saves it as an HTML file."""
             @jax.jit
             def policy_step(env_state, actor_params):
-                means, _ = actor.apply(actor_params, env_state.obs)
-                actions = nn.tanh(means)
+                if hasattr(training_state, 'encoder_state') and training_state.encoder_state is not None:
+                     node_embeds, _ = training_state.encoder_state.apply_fn(training_state.encoder_state.params, env_state.obs, train=False)
+                     logits = actor.apply(actor_params, node_embeds)
+                     actions = jax.nn.softmax(logits)
+                elif args.discrete_action:
+                     logits = actor.apply(actor_params, env_state.obs)
+                     actions = jax.nn.softmax(logits)
+                else:
+                     means, _ = actor.apply(actor_params, env_state.obs)
+                     actions = nn.tanh(means)
+                
                 next_state = env.step(env_state, actions)
                 return next_state, env_state 
             

@@ -11,6 +11,7 @@ class ReplayBufferState:
   """Contains data related to a replay buffer."""
 
   data: jnp.ndarray
+  rewards: jnp.ndarray  # Store future_cumsum_reward for prioritized sampling
   insert_position: jnp.ndarray
   sample_position: jnp.ndarray
   key: PRNGKey
@@ -51,6 +52,7 @@ class TrajectoryUniformSamplingQueue():
     def init(self, key):
         return ReplayBufferState(
             data=jnp.zeros(self._data_shape, self._data_dtype),
+            rewards=jnp.full((self._data_shape[0], self.num_envs), -1e9, dtype=jnp.float32),  # (max_size, num_envs)
             sample_position=jnp.zeros((), jnp.int32),
             insert_position=jnp.zeros((), jnp.int32),
             key=key,
@@ -95,23 +97,39 @@ class TrajectoryUniformSamplingQueue():
                 f"doesn't match the expected value ({self._data_shape})"
             )
 
-        update = self._flatten_fn(samples) #Updates has shape (unroll_len, num_envs, self._data_shape[-1])
+        update_rewards = samples.extras["future_cumsum_reward"] # (unroll_len, num_envs)
+
+        # Remove future_cumsum_reward from extras before flattening, 
+        # as it is not part of the initialized data shape
+        extras = samples.extras.copy()
+        if "future_cumsum_reward" in extras:
+            del extras["future_cumsum_reward"]
+        
+        # samples is a NamedTuple (Transition), so we use _replace
+        clean_samples = samples._replace(extras=extras)
+        
+        update = self._flatten_fn(clean_samples) #Updates has shape (unroll_len, num_envs, self._data_shape[-1])
+        
         data = buffer_state.data #shape = (max_replay_size, num_envs, data_size)
+        rewards = buffer_state.rewards #shape = (max_replay_size, num_envs)
 
         # If needed, roll the buffer to make sure there's enough space to fit
         # `update` after the current position.
         position = buffer_state.insert_position
         roll = jnp.minimum(0, len(data) - position - len(update))
         data = jax.lax.cond(roll, lambda: jnp.roll(data, roll, axis=0), lambda: data)
+        rewards = jax.lax.cond(roll, lambda: jnp.roll(rewards, roll, axis=0), lambda: rewards)
         position = position + roll
 
         # Update the buffer and the control numbers.
         data = jax.lax.dynamic_update_slice_in_dim(data, update, position, axis=0)
+        rewards = jax.lax.dynamic_update_slice_in_dim(rewards, update_rewards, position, axis=0)
         position = (position + len(update)) % (len(data) + 1)    # so whenever roll happens, position becomes len(data), else it is increased by len(update), what is the use of doing % (len(data) + 1)??
         sample_position = jnp.maximum(0, buffer_state.sample_position + roll) #what is the use of this line? sample_position always remains 0 as roll can never be positive
 
         return buffer_state.replace(
             data=data,
+            rewards=rewards,
             insert_position=position,
             sample_position=sample_position,
         )
@@ -135,40 +153,82 @@ class TrajectoryUniformSamplingQueue():
         envs_idxs = jax.random.choice(sample_key, jnp.arange(self.num_envs), shape=(shape,), replace=False)
 
         @functools.partial(jax.jit, static_argnames=("rows", "cols"))
-        def create_matrix(rows, cols, min_val, max_val, rng_key):
+        def create_prioritized_matrix(rows, cols, rewards, envs_idxs, rng_key):
+            # rewards: (buffer_size, num_envs)
+            # envs_idxs: (rows,) indices of envs to sample from
+            
             rng_key, subkey = jax.random.split(rng_key)
-            start_values = jax.random.randint(subkey, shape=(rows,), minval=min_val, maxval=max_val)
-            row_indices = jnp.arange(cols)
-            matrix = start_values[:, jnp.newaxis] + row_indices
-            return matrix
+            
+            # Select rewards for the chosen envs: (buffer_size, rows)
+            # We transpose to (rows, buffer_size) for vmap-friendly batch sampling
+            selected_rewards = rewards[:, envs_idxs].T  
+            
+            # Mask out invalid (empty) slots
+            # Slots initialized with -1e9 are invalid. 
+            # We use a threshold of -1e8 just to be safe.
+            valid_mask = selected_rewards > -1e8
+            
+            # Compute logits for sampling
+            # Higher reward = higher probability
+            # We add a large negative value to invalid slots to ensure they have ~0 probability
+            logits = selected_rewards
+            logits = jnp.where(valid_mask, logits, -1e9)
+            
+            # Apply temperature to control prioritization strength (optional, default 1.0 for now)
+            # Higher temp -> more uniform, Lower temp -> more greedy
+            temperature = 1.0 
+            logits = logits / temperature
+            
+            # Sample time indices for each env using vmap
+            # logits: (num_envs, buffer_size)
+            # rng_keys: (num_envs,)
+            rng_keys = jax.random.split(subkey, rows)
+            
+            def sample_per_env(key, lg):
+                # lg: (buffer_size,)
+                # Check if there are any valid logits
+                valid_any = jnp.any(lg > -1e8)
+                
+                # If no valid logits (buffer might be empty or all filtered), fallback to uniform
+                # But since we initialized with -1e9, we just sample uniformly from all indices
+                # if nothing is valid. However, insert_position usually guarantees some valid data.
+                # To be safe, we use a Safe Categorical or fallback.
+                
+                # Using Gumbel-Max trick or jax.random.categorical
+                # shape=(cols,) -> (sample_batch_size,)
+                return jax.random.categorical(key, lg, shape=(cols,))
+
+            time_indices = jax.vmap(sample_per_env)(rng_keys, logits)
+            
+            return time_indices
 
         @jax.jit
         def create_batch(arr_2d, indices):
             return jnp.take(arr_2d, indices, axis=0, mode="wrap")
 
-        create_batch_vmaped = jax.vmap(create_batch, in_axes=(1, 0))
+        create_batch_vmaped = jax.vmap(create_batch, in_axes=(0, 0))
 
-        matrix = create_matrix(
-            shape,
-            self.episode_length,
-            buffer_state.sample_position,
-            buffer_state.insert_position - self.episode_length,
-            sample_key,
+        # Use prioritized sampling
+        # time_indices: (num_envs, sample_batch_size)
+        time_indices = create_prioritized_matrix(
+            rows=shape,
+            cols=self._sample_batch_size,
+            rewards=buffer_state.rewards,
+            envs_idxs=envs_idxs,
+            rng_key=sample_key
         )
+        
+        # Gather data using prioritized indices
+        # data_swapped: (num_envs, max_replay_size, data_size)
+        data_swapped = buffer_state.data[:, envs_idxs, :].swapaxes(0, 1)
+        
+        # batch: (num_envs, sample_batch_size, data_size)
+        batch = create_batch_vmaped(data_swapped, time_indices)
+        
+        if self._sample_batch_size == 1:
+             batch = jnp.squeeze(batch, axis=1)
 
-        '''
-        The function create_batch will be called for every envs_idxs of buffer_state.data and every row of matrix.
-        Because every row of matrix has consecutive indices of self.episode_length, for every
-        envs_idx of envs_idxs, we will sample a random self.episode_length length sequence from 
-        buffer_state.data[:, envs_idx, :]. But I don't think the code ensures that this sequence 
-        won't be across episodes?
-
-        flatten_crl_fn takes care of this
-        '''
-        print(f"buffer_state.data[:, envs_idxs, :].shape: {buffer_state.data[:, envs_idxs, :].shape}", flush=True)
-        batch = create_batch_vmaped(buffer_state.data[:, envs_idxs, :], matrix)
-        transitions = self._unflatten_fn(batch)
-        return buffer_state.replace(key=key), transitions
+        return buffer_state.replace(key=key), self._unflatten_fn(batch)
 
     @staticmethod
     @functools.partial(jax.jit, static_argnames=("buffer_config"))
@@ -202,15 +262,50 @@ class TrajectoryUniformSamplingQueue():
         #ith row of probs will be non zero only for time indices that 
         # 1) are greater than i
         # 2) have the same seed as the ith time index
+        
+        # ===== REWARD-WEIGHTED GOAL SAMPLING =====
+        # For TSP, reward = -distance, so higher reward means shorter distance
+        # We want to sample goals from better (higher reward) trajectories more often
+        # 
+        # Compute cumulative future reward for each timestep
+        # cumsum_future[i] = sum of rewards from i to end
+        rewards = transition.reward  # (seq_len,)
+        cumsum_future = jnp.cumsum(rewards[::-1])[::-1]  # Reverse cumsum gives future sum
+        
+        # Normalize rewards to [0, 1] for weighting (higher is better)
+        # For TSP: rewards are negative, so we shift and scale
+        reward_min = jnp.min(cumsum_future)
+        reward_max = jnp.max(cumsum_future)
+        reward_range = jnp.maximum(reward_max - reward_min, 1e-6)
+        normalized_rewards = (cumsum_future - reward_min) / reward_range  # [0, 1]
+        
+        # Apply reward weighting: broadcast to (seq_len, seq_len) for each row
+        # Each row i samples from future timesteps, weighted by their cumulative reward
+        reward_weights = normalized_rewards[None, :]  # (1, seq_len)
+        
+        # Multiply probs by (1 + reward_weight) to bias towards better goals
+        # The +1 ensures all valid transitions still have non-zero probability
+        probs = probs * (1.0 + normalized_rewards[None, :])
+        # ===== END REWARD-WEIGHTED GOAL SAMPLING =====
 
-        goal_index = jax.random.categorical(sample_key, jnp.log(probs))
+        goal_index = jax.random.categorical(sample_key, jnp.log(probs + 1e-10))
         future_state = jnp.take(transition.observation, goal_index[:-1], axis=0) #the last goal_index cannot be considered as there is no future.  
         future_action = jnp.take(transition.action, goal_index[:-1], axis=0)
         goal = future_state[:, goal_start_idx : goal_end_idx]
-        # BUGFIX: Extract state AFTER goal, not from index 0
-        # obs layout: [goal(0:goal_end_idx) | state(goal_end_idx:goal_end_idx+obs_dim)]
-        future_state = future_state[:, goal_end_idx : goal_end_idx + obs_dim]
-        state = transition.observation[:-1, goal_end_idx : goal_end_idx + obs_dim]
+        
+        # Compute cumulative reward from current step to future goal step
+        # cumsum[j] - cumsum[i] = sum of rewards from i to j-1
+        # We want sum from i to goal_index[i] (inclusive), so we use cumsum[goal_index[i]+1] - cumsum[i]
+        cumsum_rewards = jnp.concatenate([jnp.array([0.0]), jnp.cumsum(rewards)])  # (seq_len + 1,)
+        current_cumsum = cumsum_rewards[:-2]  # cumsum at each timestep i, shape (seq_len-1,)
+        future_cumsum = cumsum_rewards[goal_index[:-1] + 1]  # cumsum up to goal_index (inclusive)
+        future_cumsum_reward = future_cumsum - current_cumsum  # Reward from i to goal_index[i]
+        
+        # New structure: Obs IS the state. Goal is implicit (hindsight).
+        # So we extract the full observation as state.
+        future_state = future_state[:, :obs_dim]
+        state = transition.observation[:-1, :obs_dim]
+        
         new_obs = jnp.concatenate([state, goal], axis=1) 
         # BASICALLY HERE, for each state in the 1000 time-steps, we are creating a new observation by 
         # appending the goal to the state (where the goal is extracted from the future state, which
@@ -225,6 +320,7 @@ class TrajectoryUniformSamplingQueue():
             "state": state,
             "future_state": future_state,
             "future_action": future_action,
+            "future_cumsum_reward": future_cumsum_reward,  # Cumulative reward to reach the goal
         }
 
         return transition._replace(
