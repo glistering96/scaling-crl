@@ -768,8 +768,12 @@ if __name__ == "__main__":
 
     def deterministic_actor_step(training_state, env, env_state, extra_fields):
         if training_state.encoder_state is not None:
+             mask_start = 2 * num_cities
+             mask_end = 3 * num_cities
+             action_mask = env_state.obs[:, mask_start:mask_end]
+
              node_embeddings, _ = training_state.encoder_state.apply_fn(training_state.encoder_state.params, env_state.obs, train=False)
-             logits = training_state.actor_state.apply_fn(training_state.actor_state.params, node_embeddings)
+             logits = training_state.actor_state.apply_fn(training_state.actor_state.params, node_embeddings, mask=action_mask)
              actions = logits
         elif args.discrete_action:
             logits = actor.apply(training_state.actor_state.params, env_state.obs)
@@ -792,10 +796,14 @@ if __name__ == "__main__":
     def actor_step(training_state, env, env_state, key, extra_fields):
         if training_state.encoder_state is not None:
              # TSP Logic with Shared Encoder
+             mask_start = 2 * num_cities
+             mask_end = 3 * num_cities
+             action_mask = env_state.obs[:, mask_start:mask_end]
+
              # apply_fn for encoder expects (obs, train=bool)
              node_embeddings, _ = training_state.encoder_state.apply_fn(training_state.encoder_state.params, env_state.obs, train=False)
              # apply_fn for actor head expects (node_embeddings)
-             logits = training_state.actor_state.apply_fn(training_state.actor_state.params, node_embeddings)
+             logits = training_state.actor_state.apply_fn(training_state.actor_state.params, node_embeddings, mask=action_mask)
              
              actions = jax.random.categorical(key, logits)
              actions_for_env = jax.nn.softmax(logits)
@@ -944,8 +952,17 @@ if __name__ == "__main__":
             goal = future_state[:, args.goal_start_idx : args.goal_end_idx]
             observation = jnp.concatenate([state, goal], axis=1)
 
+            # Default weights
+            weights = 1.0
+
             if encoder_params is not None:
                 # TSP Logic
+
+                # Extract Mask
+                mask_start = 2 * num_cities
+                mask_end = 3 * num_cities
+                action_mask = state[:, mask_start:mask_end] # (B, N)
+
                 # Use encoder to get embeddings
                 # We stop gradient to encoder here (critic updates encoder)
                 # Pass just 'state' (Dim 81) or 'observation' (Dim 102)?
@@ -953,8 +970,8 @@ if __name__ == "__main__":
                 node_embeddings, graph_embedding = training_state.encoder_state.apply_fn(encoder_params, state, train=False)
                 node_embeddings = jax.lax.stop_gradient(node_embeddings)
                 
-                # Apply Actor Head
-                logits = training_state.actor_state.apply_fn(actor_params, node_embeddings)
+                # Apply Actor Head with Mask
+                logits = training_state.actor_state.apply_fn(actor_params, node_embeddings, mask=action_mask)
                 
                 probs = jax.nn.softmax(logits, axis=-1)
                 gumbel_noise = jax.random.gumbel(key, shape=logits.shape)
@@ -988,11 +1005,12 @@ if __name__ == "__main__":
                 
                 g_repr = g_encoder.apply(g_encoder_params, future_node_embeddings, visit_order)
                 
-                # Q-value: distance to goal representation + reward bonus for reaching that goal
-                # future_cumsum_reward is the cumulative reward from current state to goal state
-                # For TSP: reward = -distance, so higher (less negative) cumsum_reward = shorter path
-                future_reward = transitions.extras["future_cumsum_reward"]  # (B,) negative values
-                qf_pi = -jnp.sqrt(jnp.sum((sa_repr - g_repr) ** 2, axis=-1)) + args.reward_weight_beta * future_reward
+                # Q-value: distance to goal representation
+                qf_pi = -jnp.sqrt(jnp.sum((sa_repr - g_repr) ** 2, axis=-1))
+
+                # Reward Weighting
+                future_reward = transitions.extras["future_cumsum_reward"]
+                weights = jax.nn.softmax(args.reward_weight_beta * future_reward) * args.batch_size
 
             elif args.discrete_action:
                 # Discrete action: categorical distribution
@@ -1026,9 +1044,9 @@ if __name__ == "__main__":
                 qf_pi = -jnp.sqrt(jnp.sum((sa_repr - g_repr) ** 2, axis=-1))
     
             if args.disable_entropy:
-                actor_loss = -jnp.mean(qf_pi)
+                actor_loss = -jnp.mean(weights * qf_pi)
             else:
-                actor_loss = jnp.mean( jnp.exp(log_alpha) * log_prob - (qf_pi) )
+                actor_loss = jnp.mean( weights * (jnp.exp(log_alpha) * log_prob - (qf_pi)) )
 
             return actor_loss, log_prob
 
@@ -1261,7 +1279,7 @@ if __name__ == "__main__":
         # process transitions for training
         batch_keys = jax.random.split(sampling_key, transitions.observation.shape[0])
         transitions = jax.vmap(TrajectoryUniformSamplingQueue.flatten_crl_fn, in_axes=(None, 0, 0))(
-            (args.gamma, args.obs_dim, args.goal_start_idx, args.goal_end_idx), transitions, batch_keys
+            (args.gamma, args.obs_dim, args.goal_start_idx, args.goal_end_idx, args.reward_weight_beta), transitions, batch_keys
         )
         
         transitions = jax.tree_util.tree_map(
@@ -1428,8 +1446,12 @@ if __name__ == "__main__":
             @jax.jit
             def policy_step(env_state, actor_params):
                 if hasattr(training_state, 'encoder_state') and training_state.encoder_state is not None:
+                     mask_start = 2 * num_cities
+                     mask_end = 3 * num_cities
+                     action_mask = env_state.obs[mask_start:mask_end]
+
                      node_embeds, _ = training_state.encoder_state.apply_fn(training_state.encoder_state.params, env_state.obs, train=False)
-                     logits = actor.apply(actor_params, node_embeds)
+                     logits = actor.apply(actor_params, node_embeds, mask=action_mask)
                      actions = jax.nn.softmax(logits)
                 elif args.discrete_action:
                      logits = actor.apply(actor_params, env_state.obs)

@@ -174,10 +174,16 @@ class TSPActorHead(nn.Module):
      Outputs: Logits (B, N)
     """
     @nn.compact
-    def __call__(self, node_embeddings: jnp.ndarray):
+    def __call__(self, node_embeddings: jnp.ndarray, mask: Optional[jnp.ndarray] = None):
         # Simple projection to scalar for each node
         # (B, N, E) -> (B, N, 1) -> (B, N)
         logits = nn.Dense(1)(node_embeddings).squeeze(-1)
+
+        if mask is not None:
+            # mask: (B, N) where 1 means invalid/visited
+            # Apply large negative value to invalid actions
+            logits = logits - mask * 1e10
+
         return logits
 
 class TSPCriticHead(nn.Module):
