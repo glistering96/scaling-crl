@@ -13,6 +13,10 @@ Tests cover:
 """
 
 import unittest
+import sys
+import os
+sys.path.append(os.getcwd())
+
 import jax
 import jax.numpy as jp
 from envs.tsp import TSP
@@ -170,7 +174,7 @@ class TestTSPEnvironment(unittest.TestCase):
         )
     
     def test_episode_termination(self):
-        """Test episode terminates after visiting all cities."""
+        """Test episode terminates after visiting all cities and returning to start."""
         state = self.env.reset(self.rng)
         
         # Visit all cities sequentially
@@ -186,16 +190,30 @@ class TestTSPEnvironment(unittest.TestCase):
             
             state = self.env.step(state, action)
         
-        # After visiting all cities, episode should be done
-        self.assertEqual(float(state.done), 1.0)
+        # After visiting all cities, episode should NOT be done yet
+        self.assertEqual(float(state.done), 0.0)
         self.assertEqual(float(state.metrics["cities_visited"]), float(self.num_cities))
+
+        # Perform one more step to return to start
+        city_coords = state.info["city_coords"]
+        action = city_coords[0] # Target start city
+
+        state = self.env.step(state, action)
+
+        # Now episode should be done
+        self.assertEqual(float(state.done), 1.0)
+
+        # Check if we returned to start
+        current_pos = state.info["current_pos"]
+        start_pos = city_coords[0]
+        self.assertTrue(jp.allclose(current_pos, start_pos))
     
     def test_completion_bonus(self):
-        """Test completion bonus is awarded when all cities visited."""
+        """Test completion bonus is awarded when tour is completed (returned to start)."""
         state = self.env.reset(self.rng)
         
-        # Visit all cities except last one
-        for i in range(1, self.num_cities - 1):
+        # Visit all cities
+        for i in range(1, self.num_cities):
             city_coords = state.info["city_coords"]
             visited = state.info["visited"]
             
@@ -206,27 +224,26 @@ class TestTSPEnvironment(unittest.TestCase):
                     break
             
             state = self.env.step(state, action)
+
+        # Check reward for last city visit (should NOT have bonus yet)
+        self.assertLessEqual(float(state.reward), 0.0)
         
-        # Last step should include completion bonus
+        # Perform return to start step
         city_coords = state.info["city_coords"]
-        visited = state.info["visited"]
-        for j in range(self.num_cities):
-            if visited[j] < 0.5:
-                action = city_coords[j]
-                break
+        action = city_coords[0]
         
-        prev_distance = jp.linalg.norm(action - state.info["current_pos"])
-        expected_reward = (
-            -prev_distance * self.env.distance_penalty_scale +
-            self.env.completion_bonus
-        )
+        prev_pos = state.info["current_pos"]
+        dist_to_start = jp.linalg.norm(city_coords[0] - prev_pos)
         
         final_state = self.env.step(state, action)
         
         # Reward should include completion bonus
-        self.assertGreater(
+        expected_reward_without_bonus = -dist_to_start * self.env.distance_penalty_scale
+
+        self.assertAlmostEqual(
             float(final_state.reward),
-            -prev_distance * self.env.distance_penalty_scale
+            float(expected_reward_without_bonus + self.env.completion_bonus),
+            delta=0.1
         )
     
     def test_goal_conditioned_interface(self):

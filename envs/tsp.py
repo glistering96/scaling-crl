@@ -165,14 +165,26 @@ class TSP:
             city_coords - action[None, :], axis=1
         )
         
-        # Mask visited cities with large distance
+        # Check if all cities were already visited before this step
+        all_visited_prev = jp.sum(visited) >= self.num_cities
+
+        # Determine available cities
+        # If all cities visited, we must return to start (index 0)
+        # Otherwise, we can visit any unvisited city
+        available_mask = jp.where(
+            all_visited_prev,
+            jp.arange(self.num_cities) == 0,  # Only start city available
+            visited < 0.5                     # Only unvisited cities available
+        )
+
+        # Mask unavailable cities with large distance
         distances_to_action = jp.where(
-            visited > 0.5,
-            jp.full_like(distances_to_action, 1e10),
-            distances_to_action
+            available_mask,
+            distances_to_action,
+            1e10
         )
         
-        # Select nearest unvisited city
+        # Select nearest available city
         next_city_idx = jp.argmin(distances_to_action)
         next_pos = city_coords[next_city_idx]
         
@@ -182,21 +194,25 @@ class TSP:
         # Update visited mask
         new_visited = visited.at[next_city_idx].set(1.0)
         
-        # Check if all cities visited
-        all_visited = jp.sum(new_visited) >= self.num_cities
+        # Check if all cities visited (after this step)
+        # all_visited_now = jp.sum(new_visited) >= self.num_cities
+
+        # Check if tour is complete (all visited AND returned to start)
+        # We are done if we were already all visited and took a step (which must be to start)
+        tour_complete = all_visited_prev
         
         # Calculate reward
         reward = -distance * self.distance_penalty_scale
         
-        # Bonus for completing tour (all cities visited)
+        # Bonus for completing tour
         reward = jp.where(
-            all_visited,
+            tour_complete,
             reward + self.completion_bonus,
             reward
         )
         
-        # Episode done when all cities visited
-        done = jp.float32(all_visited)
+        # Episode done when tour complete
+        done = jp.float32(tour_complete)
         
         # Update metrics
         total_distance = state.metrics["total_distance"] + distance
@@ -205,8 +221,8 @@ class TSP:
         # Distance to goal (starting city) for metrics
         dist_to_goal = jp.linalg.norm(next_pos - city_coords[0])
         
-        # Success: all cities visited and back near start
-        success = jp.float32(all_visited & (dist_to_goal < 0.5))
+        # Success: tour complete
+        success = jp.float32(tour_complete)
         
         # Update seed for trajectory tracking
         if "steps" in state.info.keys():
