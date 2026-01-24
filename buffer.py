@@ -234,7 +234,7 @@ class TrajectoryUniformSamplingQueue():
     @functools.partial(jax.jit, static_argnames=("buffer_config"))
     def flatten_crl_fn(buffer_config, transition, sample_key):
 
-        gamma, obs_dim, goal_start_idx, goal_end_idx = buffer_config
+        gamma, obs_dim, goal_start_idx, goal_end_idx, reward_beta = buffer_config
 
         # Because it's vmaped transition.obs.shape is of shape (episode_len, obs_dim)
         seq_len = transition.observation.shape[0]
@@ -283,9 +283,9 @@ class TrajectoryUniformSamplingQueue():
         # Each row i samples from future timesteps, weighted by their cumulative reward
         reward_weights = normalized_rewards[None, :]  # (1, seq_len)
         
-        # Multiply probs by (1 + reward_weight) to bias towards better goals
-        # The +1 ensures all valid transitions still have non-zero probability
-        probs = probs * (1.0 + normalized_rewards[None, :])
+        # Multiply probs by exp(beta * normalized_reward) to bias towards better goals
+        # normalized_rewards is in [0, 1].
+        probs = probs * jnp.exp(reward_beta * normalized_rewards[None, :])
         # ===== END REWARD-WEIGHTED GOAL SAMPLING =====
 
         goal_index = jax.random.categorical(sample_key, jnp.log(probs + 1e-10))
